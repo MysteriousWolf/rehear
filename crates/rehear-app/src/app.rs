@@ -919,7 +919,13 @@ impl Rehear {
             ]
             .spacing(12),
         )
-        .padding(16)
+        // On macOS the titlebar is transparent and the content view is
+        // full-size, so add extra top padding to clear the traffic-light
+        // buttons (~28 pt tall) while keeping 16 pt on all other sides.
+        .padding({
+            let top = if cfg!(target_os = "macos") { 44.0_f32 } else { 16.0_f32 };
+            iced::Padding { top, right: 16.0, bottom: 16.0, left: 16.0 }
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

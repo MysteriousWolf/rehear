@@ -15,8 +15,31 @@ fn main() -> iced::Result {
         .with_timer(tracing_subscriber::fmt::time::SystemTime)
         .init();
 
+    let window = window_settings();
+
     iced::application(Rehear::new, Rehear::update, Rehear::view)
         .subscription(Rehear::subscription)
         .title("Rehear")
+        .window(window)
         .run()
+}
+
+fn window_settings() -> iced::window::Settings {
+    let mut s = iced::window::Settings::default();
+
+    // On macOS: hide the titlebar and let content fill the full window so the
+    // app looks like a seamless surface.  The native traffic-light buttons are
+    // preserved by the OS; we just make the titlebar transparent and extend
+    // the content view behind it.
+    #[cfg(target_os = "macos")]
+    {
+        use iced::window::settings::PlatformSpecific;
+        s.platform_specific = PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        };
+    }
+
+    s
 }
