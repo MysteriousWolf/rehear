@@ -37,6 +37,12 @@ and tempo independently, set loop points, and practice sections repeatedly.
 - No em dashes in any user-facing text or comments
 - Prefer clear, concise comments
 
+## Git Workflow
+- Commit after every logical unit of work (a new feature, a bug fix, a phase)
+- Write concise commit messages: imperative mood, no em dashes
+- Never leave a session without committing completed work
+- Do not commit broken or non-compiling code -- always `cargo check` first
+
 ## Build & Run
 ```sh
 cargo run -p rehear-app           # run the app
