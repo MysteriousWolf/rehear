@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::{button, column, container, pick_list, row, slider, text, text_input};
-use iced::{Element, Length, Subscription, Task};
+use iced::{Background, Color, Element, Length, Subscription, Task};
 use rehear_core::{
-    semitone_distance, Engine, EngineCommand, Key, MusicalKey, PlaybackState, Scale,
+    semitone_distance, Engine, EngineCommand, Key, LoopRegion, MusicalKey, PlaybackState, Scale,
     TransportStatus, ALL_KEYS, ALL_SCALES,
 };
 use tracing::{debug, info};
@@ -22,8 +22,12 @@ pub struct Rehear {
     semitone_shift: i32,
     /// Playback speed ratio: 1.0 = original, 0.75 = 75% speed, 2.0 = double speed.
     tempo_ratio: f64,
+
     loop_enabled: bool,
+    loop_in: Option<Duration>,
+    loop_out: Option<Duration>,
     loop_delay_ms: u32,
+
     count_in_enabled: bool,
     count_in_bars: u8,
     /// Normalized playback position in [0.0, 1.0].
@@ -68,6 +72,7 @@ pub enum Message {
     SetLoopOut,
     ToggleLoop,
     SetLoopDelay(u32),
+    ClearLoop,
     ToggleCountIn,
     SetCountInBars(u8),
 }
@@ -86,6 +91,8 @@ impl Rehear {
             semitone_shift: 0,
             tempo_ratio: 1.0,
             loop_enabled: false,
+            loop_in: None,
+            loop_out: None,
             loop_delay_ms: 0,
             count_in_enabled: false,
             count_in_bars: 1,
@@ -250,15 +257,38 @@ impl Rehear {
             }
 
             // -- Loop / count-in -------------------------------------------
-            Message::SetLoopIn => debug!("loop in point set"),
-            Message::SetLoopOut => debug!("loop out point set"),
+            Message::SetLoopIn => {
+                if let Some(ref t) = self.transport {
+                    let pos = t.position;
+                    self.loop_in = Some(pos);
+                    info!(pos_secs = pos.as_secs_f64(), "loop in point set");
+                    self.sync_loop_region();
+                }
+            }
+            Message::SetLoopOut => {
+                if let Some(ref t) = self.transport {
+                    let pos = t.position;
+                    self.loop_out = Some(pos);
+                    info!(pos_secs = pos.as_secs_f64(), "loop out point set");
+                    self.sync_loop_region();
+                }
+            }
             Message::ToggleLoop => {
                 self.loop_enabled = !self.loop_enabled;
                 debug!(enabled = self.loop_enabled, "loop toggled");
+                self.sync_loop_region();
             }
             Message::SetLoopDelay(ms) => {
                 debug!(ms, "loop delay changed");
                 self.loop_delay_ms = ms;
+                self.engine
+                    .send(EngineCommand::SetLoopDelay(Duration::from_millis(ms as u64)));
+            }
+            Message::ClearLoop => {
+                self.loop_in = None;
+                self.loop_out = None;
+                self.engine.send(EngineCommand::SetLoopRegion(None));
+                info!("loop region cleared");
             }
             Message::ToggleCountIn => {
                 self.count_in_enabled = !self.count_in_enabled;
@@ -281,6 +311,30 @@ impl Rehear {
             self.semitone_shift = shift as i32;
             self.engine
                 .send(EngineCommand::SetPitchShift(shift));
+        }
+    }
+
+    /// Send the current loop region to the engine based on app state.
+    /// Sends None when loop is disabled or either endpoint is missing.
+    fn sync_loop_region(&mut self) {
+        if !self.loop_enabled {
+            self.engine.send(EngineCommand::SetLoopRegion(None));
+            return;
+        }
+        match (self.loop_in, self.loop_out) {
+            (Some(a), Some(b)) => {
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                info!(
+                    start_secs = start.as_secs_f64(),
+                    end_secs = end.as_secs_f64(),
+                    "syncing loop region to engine"
+                );
+                self.engine
+                    .send(EngineCommand::SetLoopRegion(Some(LoopRegion { start, end })));
+            }
+            _ => {
+                self.engine.send(EngineCommand::SetLoopRegion(None));
+            }
         }
     }
 
@@ -326,8 +380,17 @@ impl Rehear {
         } else {
             slider(0.0..=1.0, 0.0, |_| Message::Seek(0.0)).width(Length::Fill)
         };
-        let timeline =
-            row![text(pos_str).width(120), seek].spacing(8).align_y(iced::alignment::Vertical::Center);
+
+        // Loop region indicator: thin colored bar aligned with the seek slider.
+        let loop_bar = self.build_loop_bar();
+
+        let timeline = column![
+            row![text(pos_str).width(120), seek]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+            loop_bar,
+        ]
+        .spacing(2);
 
         // -- Transport controls ----------------------------------------------
         let is_playing = self
@@ -409,16 +472,37 @@ impl Rehear {
         .width(Length::Fill);
 
         // -- Loop panel ------------------------------------------------------
+        let loop_in_str = fmt_loop_time(self.loop_in);
+        let loop_out_str = fmt_loop_time(self.loop_out);
+
         let loop_panel = column![
             text("Loop").size(14),
-            button(if self.loop_enabled { "Loop: ON" } else { "Loop: OFF" })
-                .on_press(Message::ToggleLoop),
             row![
-                button("[").on_press(Message::SetLoopIn),
-                button("]").on_press(Message::SetLoopOut),
+                button(if self.loop_enabled { "Loop: ON" } else { "Loop: OFF" })
+                    .on_press(Message::ToggleLoop),
+                button("Clear").on_press(Message::ClearLoop),
             ]
             .spacing(4),
-            text(format!("Delay: {} ms", self.loop_delay_ms)),
+            row![
+                button("Set In").on_press(Message::SetLoopIn),
+                text(loop_in_str).width(Length::Fill),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                button("Set Out").on_press(Message::SetLoopOut),
+                text(loop_out_str).width(Length::Fill),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                text("Delay:").width(45),
+                slider(0u32..=5000u32, self.loop_delay_ms, Message::SetLoopDelay)
+                    .step(100u32)
+                    .width(Length::Fill),
+                text(format!("{} ms", self.loop_delay_ms)).width(55),
+            ]
+            .spacing(4),
         ]
         .spacing(5)
         .width(Length::Fill);
@@ -444,6 +528,57 @@ impl Rehear {
         .height(Length::Fill)
         .into()
     }
+
+    /// Build a thin loop-region indicator bar sized to match the seek slider.
+    /// Returns an empty row when no loop region is defined or no track is loaded.
+    fn build_loop_bar(&self) -> Element<'_, Message> {
+        let dur = match self.transport.as_ref().filter(|t| t.duration > Duration::ZERO) {
+            Some(t) => t.duration.as_secs_f64(),
+            None => return row![].width(Length::Fill).into(),
+        };
+
+        let (lo, hi) = match (self.loop_in, self.loop_out) {
+            (Some(a), Some(b)) => {
+                let a = a.as_secs_f64() / dur;
+                let b = b.as_secs_f64() / dur;
+                if a <= b { (a, b) } else { (b, a) }
+            }
+            _ => return row![].width(Length::Fill).into(),
+        };
+
+        // Convert normalized positions to FillPortion integers (out of 10000).
+        let total: u16 = 10000;
+        let left = (lo.clamp(0.0, 1.0) * total as f64) as u16;
+        let right_start = (hi.clamp(0.0, 1.0) * total as f64) as u16;
+        let mid = right_start.saturating_sub(left).max(1);
+        let right = total.saturating_sub(left.saturating_add(mid));
+
+        // The seek slider has ~128px label offset on the left (text width(120) + spacing 8).
+        // Replicate that offset so the bar aligns under the slider track.
+        let bar = row![
+            container(text(""))
+                .width(Length::FillPortion(left))
+                .height(Length::Fixed(4.0)),
+            container(text(""))
+                .width(Length::FillPortion(mid))
+                .height(Length::Fixed(4.0))
+                .style(|_theme: &iced::Theme| iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.2, 0.6, 1.0, 0.55))),
+                    ..Default::default()
+                }),
+            container(text(""))
+                .width(Length::FillPortion(right))
+                .height(Length::Fixed(4.0)),
+        ]
+        .width(Length::Fill);
+
+        row![
+            // Offset matching the position label width + spacing in the timeline row
+            container(text("")).width(Length::Fixed(128.0)),
+            bar,
+        ]
+        .into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +592,20 @@ fn fmt_position(transport: Option<&TransportStatus>) -> String {
             let p = t.position.as_secs();
             let d = t.duration.as_secs();
             format!("{}:{:02} / {}:{:02}", p / 60, p % 60, d / 60, d % 60)
+        }
+    }
+}
+
+/// Format a loop in/out point as M:SS.mmm, or "--:--.---" if unset.
+fn fmt_loop_time(t: Option<Duration>) -> String {
+    match t {
+        None => "--:--.---".into(),
+        Some(d) => {
+            let total_ms = d.as_millis();
+            let mins = total_ms / 60000;
+            let secs = (total_ms % 60000) / 1000;
+            let ms = total_ms % 1000;
+            format!("{mins}:{secs:02}.{ms:03}")
         }
     }
 }

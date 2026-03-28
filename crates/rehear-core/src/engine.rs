@@ -7,7 +7,7 @@ use tracing::{debug, error, info, warn};
 use crate::audio::decoder::decode_file;
 use crate::audio::output::AudioOutput;
 use crate::dsp::stretch::semitones_to_ratio;
-use crate::transport::{EngineCommand, PlaybackState, TransportStatus};
+use crate::transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};
 
 /// Handle to the background audio engine.
 /// Drop this to shut down the engine thread (command channel closes).
@@ -77,6 +77,11 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     // Persisted DSP settings, applied to new AudioOutput instances on load.
     let mut pitch_shift: i8 = 0;
     let mut tempo_ratio: f64 = 1.0;
+    // Loop state
+    let mut loop_region: Option<LoopRegion> = None;
+    let mut loop_delay = Duration::ZERO;
+    // When Some, audio is silenced and we wait until this instant to restart.
+    let mut loop_wait_until: Option<Instant> = None;
     let mut last_status_log = Instant::now();
 
     loop {
@@ -90,6 +95,9 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                     &mut duration,
                     &mut pitch_shift,
                     &mut tempo_ratio,
+                    &mut loop_region,
+                    &mut loop_delay,
+                    &mut loop_wait_until,
                 ),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -99,12 +107,49 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
             }
         }
 
-        // Detect end of playback.
         if state == PlaybackState::Playing {
+            // Check whether the playback position has reached the loop end.
+            // Only fire once per boundary (loop_wait_until guards re-entry).
+            if let (Some(region), Some(ao)) = (loop_region, &output) {
+                if loop_wait_until.is_none() && ao.position() >= region.end {
+                    info!(
+                        pos_secs = ao.position().as_secs_f64(),
+                        end_secs = region.end.as_secs_f64(),
+                        delay_ms = loop_delay.as_millis(),
+                        "loop boundary reached"
+                    );
+                    ao.pause();
+                    ao.seek(region.start); // sets flush flag; rubberband resets on next play
+                    loop_wait_until = Some(Instant::now() + loop_delay);
+                    debug!("loop delay started");
+                }
+            }
+
+            // Resume playback once the loop delay has elapsed.
+            if let Some(until) = loop_wait_until {
+                if Instant::now() >= until {
+                    loop_wait_until = None;
+                    if let Some(ref ao) = output {
+                        ao.play();
+                        info!("loop restarted");
+                    }
+                }
+            }
+        }
+
+        // Detect end of playback (skip while waiting for the loop delay).
+        if state == PlaybackState::Playing && loop_wait_until.is_none() {
             if let Some(ref ao) = output {
                 if ao.is_at_end() {
-                    state = PlaybackState::Stopped;
-                    info!("playback reached end of track");
+                    if let Some(region) = loop_region {
+                        // Track ended while looping; restart from loop start.
+                        ao.seek(region.start);
+                        ao.play();
+                        info!("track end reached during loop, restarting from loop start");
+                    } else {
+                        state = PlaybackState::Stopped;
+                        info!("playback reached end of track");
+                    }
                 }
             }
         }
@@ -140,6 +185,9 @@ fn handle_command(
     duration: &mut Duration,
     pitch_shift: &mut i8,
     tempo_ratio: &mut f64,
+    loop_region: &mut Option<LoopRegion>,
+    loop_delay: &mut Duration,
+    loop_wait_until: &mut Option<Instant>,
 ) {
     debug!(?cmd, "engine command");
 
@@ -148,6 +196,7 @@ fn handle_command(
             *output = None;
             *state = PlaybackState::Stopped;
             *duration = Duration::ZERO;
+            *loop_wait_until = None;
 
             info!(path = %path.display(), "loading file");
             match decode_file(&path) {
@@ -186,6 +235,7 @@ fn handle_command(
             if let Some(ao) = output {
                 ao.pause();
                 *state = PlaybackState::Paused;
+                *loop_wait_until = None; // cancel any pending loop delay
                 debug!("playback paused");
             }
         }
@@ -194,6 +244,7 @@ fn handle_command(
             if let Some(ao) = output {
                 ao.stop();
                 *state = PlaybackState::Stopped;
+                *loop_wait_until = None; // cancel any pending loop delay
                 debug!("playback stopped");
             }
         }
@@ -222,9 +273,31 @@ fn handle_command(
             }
         }
 
-        EngineCommand::SetLoopRegion(_)
-        | EngineCommand::SetLoopDelay(_)
-        | EngineCommand::SetCountIn { .. } => {
+        EngineCommand::SetLoopRegion(region) => {
+            *loop_region = region;
+            *loop_wait_until = None; // cancel any in-flight delay
+            match region {
+                Some(r) => {
+                    let region_ms = (r.end - r.start).as_millis();
+                    if region_ms < 100 {
+                        warn!(region_ms, "loop region is very short (< 100 ms); expect imprecision");
+                    }
+                    info!(
+                        start_secs = r.start.as_secs_f64(),
+                        end_secs = r.end.as_secs_f64(),
+                        "loop region set"
+                    );
+                }
+                None => info!("loop region cleared"),
+            }
+        }
+
+        EngineCommand::SetLoopDelay(delay) => {
+            debug!(delay_ms = delay.as_millis(), "loop delay updated");
+            *loop_delay = delay;
+        }
+
+        EngineCommand::SetCountIn { .. } => {
             debug!(?cmd, "command not yet implemented");
         }
     }
