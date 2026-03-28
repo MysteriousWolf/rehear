@@ -7,4 +7,5 @@ pub mod transport;
 
 pub use engine::Engine;
 pub use music::{semitone_distance, Key, MusicalKey, Scale, ALL_KEYS, ALL_SCALES};
+pub use source::youtube::{SearchResult, YtDlpError};
 pub use transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};

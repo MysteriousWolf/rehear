@@ -1,13 +1,41 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, container, pick_list, row, slider, text, text_input};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, slider, text, text_input,
+};
 use iced::{Background, Color, Element, Length, Subscription, Task};
 use rehear_core::{
-    semitone_distance, Engine, EngineCommand, Key, LoopRegion, MusicalKey, PlaybackState, Scale,
-    TransportStatus, ALL_KEYS, ALL_SCALES,
+    semitone_distance, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
+    PlaybackState, Scale, SearchResult, TransportStatus, ALL_KEYS, ALL_SCALES,
 };
 use tracing::{debug, info};
+
+// ---------------------------------------------------------------------------
+// Source selector
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchSource {
+    File,
+    YouTube,
+}
+
+impl fmt::Display for SearchSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SearchSource::File => f.write_str("File"),
+            SearchSource::YouTube => f.write_str("YouTube"),
+        }
+    }
+}
+
+const ALL_SOURCES: &[SearchSource] = &[SearchSource::File, SearchSource::YouTube];
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
 
 pub struct Rehear {
     engine: Engine,
@@ -15,7 +43,18 @@ pub struct Rehear {
     loading: bool,
     last_seek: Option<Instant>,
 
+    // Search / source
+    search_source: SearchSource,
     search_query: String,
+    search_results: Vec<SearchResult>,
+    searching: bool,
+    search_error: Option<String>,
+    /// Video ID currently being downloaded, if any.
+    downloading: Option<String>,
+    download_error: Option<String>,
+    cache_dir: PathBuf,
+
+    // Pitch
     source_key: Option<MusicalKey>,
     target_key: Option<MusicalKey>,
     /// Manual semitone shift in [-12, 12]. Auto-filled from key pair when both are set.
@@ -23,17 +62,24 @@ pub struct Rehear {
     /// Playback speed ratio: 1.0 = original, 0.75 = 75% speed, 2.0 = double speed.
     tempo_ratio: f64,
 
+    // Loop
     loop_enabled: bool,
     loop_in: Option<Duration>,
     loop_out: Option<Duration>,
     loop_delay_ms: u32,
 
+    // Count-in
     count_in_enabled: bool,
     count_in_bars: u8,
+
     /// Normalized playback position in [0.0, 1.0].
     playback_pos: f64,
     transport: Option<TransportStatus>,
 }
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -53,8 +99,16 @@ pub enum Message {
     Seek(f64),
 
     // Search
+    SetSearchSource(SearchSource),
     SearchQueryChanged(String),
     SearchSubmit,
+    SearchResultsReceived(Vec<SearchResult>),
+    SearchFailed(String),
+
+    // YouTube download
+    DownloadStart(String), // video_id
+    DownloadComplete(PathBuf),
+    DownloadFailed(String),
 
     // Pitch controls
     SetSourceRoot(Key),
@@ -77,15 +131,30 @@ pub enum Message {
     SetCountInBars(u8),
 }
 
+// ---------------------------------------------------------------------------
+// App impl
+// ---------------------------------------------------------------------------
+
 impl Rehear {
     pub fn new() -> (Self, Task<Message>) {
+        let cache_dir = directories::ProjectDirs::from("", "", "rehear")
+            .map(|p| p.cache_dir().to_path_buf())
+            .unwrap_or_else(|| std::env::temp_dir().join("rehear"));
+
         let engine = Engine::new();
         let state = Self {
             engine,
             track_name: None,
             loading: false,
             last_seek: None,
+            search_source: SearchSource::YouTube,
             search_query: String::new(),
+            search_results: Vec::new(),
+            searching: false,
+            search_error: None,
+            downloading: None,
+            download_error: None,
+            cache_dir,
             source_key: None,
             target_key: None,
             semitone_shift: 0,
@@ -174,86 +243,147 @@ impl Rehear {
                 debug!("transport: play");
                 self.engine.send(EngineCommand::Play);
             }
-
             Message::Pause => {
                 debug!("transport: pause");
                 self.engine.send(EngineCommand::Pause);
             }
-
             Message::Stop => {
                 debug!("transport: stop");
                 self.engine.send(EngineCommand::Stop);
                 self.playback_pos = 0.0;
             }
-
             Message::Seek(norm) => {
                 debug!(norm, "seek");
                 self.playback_pos = norm;
                 self.last_seek = Some(Instant::now());
                 if let Some(ref t) = self.transport {
                     if t.duration > Duration::ZERO {
-                        let pos =
-                            Duration::from_secs_f64(norm * t.duration.as_secs_f64());
+                        let pos = Duration::from_secs_f64(norm * t.duration.as_secs_f64());
                         self.engine.send(EngineCommand::Seek(pos));
                     }
                 }
             }
 
-            // -- Search -----------------------------------------------------
+            // -- Search / source selector -----------------------------------
+            Message::SetSearchSource(src) => {
+                self.search_source = src;
+                self.search_results.clear();
+                self.search_error = None;
+            }
+
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
             }
+
             Message::SearchSubmit => {
-                info!(query = %self.search_query, "search submitted");
+                match self.search_source {
+                    SearchSource::File => {
+                        // Delegate to the file dialog.
+                        return self.update(Message::LoadFile);
+                    }
+                    SearchSource::YouTube => {
+                        if self.search_query.trim().is_empty() || self.searching {
+                            return Task::none();
+                        }
+                        self.searching = true;
+                        self.search_results.clear();
+                        self.search_error = None;
+                        let query = self.search_query.clone();
+                        info!(%query, "submitting YouTube search");
+                        return Task::perform(
+                            async move { youtube::search(&query).await },
+                            |result| match result {
+                                Ok(results) => Message::SearchResultsReceived(results),
+                                Err(e) => Message::SearchFailed(e.to_string()),
+                            },
+                        );
+                    }
+                }
+            }
+
+            Message::SearchResultsReceived(results) => {
+                info!(count = results.len(), "search results received");
+                self.searching = false;
+                self.search_results = results;
+                self.search_error = None;
+            }
+
+            Message::SearchFailed(err) => {
+                self.searching = false;
+                self.search_error = Some(err.clone());
+                info!(err, "YouTube search failed");
+            }
+
+            // -- YouTube download -------------------------------------------
+            Message::DownloadStart(video_id) => {
+                if self.downloading.is_some() {
+                    return Task::none(); // one download at a time
+                }
+                self.downloading = Some(video_id.clone());
+                self.download_error = None;
+                let cache_dir = self.cache_dir.clone();
+                info!(%video_id, "starting download");
+                return Task::perform(
+                    async move { youtube::download(&video_id, &cache_dir).await },
+                    |result| match result {
+                        Ok(path) => Message::DownloadComplete(path),
+                        Err(e) => Message::DownloadFailed(e.to_string()),
+                    },
+                );
+            }
+
+            Message::DownloadComplete(path) => {
+                info!(path = %path.display(), "download complete, loading file");
+                self.downloading = None;
+                // Reuse the file-load path.
+                self.track_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                self.loading = true;
+                self.transport = None;
+                self.playback_pos = 0.0;
+                self.engine.send(EngineCommand::LoadFile(path));
+            }
+
+            Message::DownloadFailed(err) => {
+                self.download_error = Some(err.clone());
+                self.downloading = None;
+                info!(err, "download failed");
             }
 
             // -- Pitch controls ---------------------------------------------
             Message::SetSourceRoot(root) => {
-                let scale = self
-                    .source_key
-                    .map(|k| k.scale)
-                    .unwrap_or(Scale::Major);
+                let scale = self.source_key.map(|k| k.scale).unwrap_or(Scale::Major);
                 self.source_key = Some(MusicalKey::new(root, scale));
                 self.apply_key_shift();
             }
             Message::SetSourceScale(scale) => {
-                let root = self
-                    .source_key
-                    .map(|k| k.root)
-                    .unwrap_or(Key::C);
+                let root = self.source_key.map(|k| k.root).unwrap_or(Key::C);
                 self.source_key = Some(MusicalKey::new(root, scale));
                 self.apply_key_shift();
             }
             Message::SetTargetRoot(root) => {
-                let scale = self
-                    .target_key
-                    .map(|k| k.scale)
-                    .unwrap_or(Scale::Major);
+                let scale = self.target_key.map(|k| k.scale).unwrap_or(Scale::Major);
                 self.target_key = Some(MusicalKey::new(root, scale));
                 self.apply_key_shift();
             }
             Message::SetTargetScale(scale) => {
-                let root = self
-                    .target_key
-                    .map(|k| k.root)
-                    .unwrap_or(Key::C);
+                let root = self.target_key.map(|k| k.root).unwrap_or(Key::C);
                 self.target_key = Some(MusicalKey::new(root, scale));
                 self.apply_key_shift();
             }
-
             Message::SetSemitoneShift(shift) => {
                 debug!(shift, "manual semitone shift");
                 self.semitone_shift = shift;
-                self.engine
-                    .send(EngineCommand::SetPitchShift(shift as i8));
+                self.engine.send(EngineCommand::SetPitchShift(shift as i8));
             }
 
             // -- Tempo control ---------------------------------------------
             Message::SetTempoRatio(ratio) => {
                 debug!(ratio, "tempo ratio changed");
                 self.tempo_ratio = ratio;
-                self.engine
-                    .send(EngineCommand::SetTempoRatio(ratio));
+                self.engine.send(EngineCommand::SetTempoRatio(ratio));
             }
 
             // -- Loop / count-in -------------------------------------------
@@ -303,18 +433,16 @@ impl Rehear {
         Task::none()
     }
 
-    /// If both source and target keys are known, compute and apply the shift.
     fn apply_key_shift(&mut self) {
         if let (Some(src), Some(tgt)) = (self.source_key, self.target_key) {
             let shift = semitone_distance(&src, &tgt);
             info!(shift, src = %src, tgt = %tgt, "key-based pitch shift");
             self.semitone_shift = shift as i32;
-            self.engine
-                .send(EngineCommand::SetPitchShift(shift));
+            self.engine.send(EngineCommand::SetPitchShift(shift));
         }
     }
 
-    /// Send the current loop region to the engine based on app state.
+    /// Send the current loop region to the engine.
     /// Sends None when loop is disabled or either endpoint is missing.
     fn sync_loop_region(&mut self) {
         if !self.loop_enabled {
@@ -324,19 +452,16 @@ impl Rehear {
         match (self.loop_in, self.loop_out) {
             (Some(a), Some(b)) => {
                 let (start, end) = if a <= b { (a, b) } else { (b, a) };
-                info!(
-                    start_secs = start.as_secs_f64(),
-                    end_secs = end.as_secs_f64(),
-                    "syncing loop region to engine"
-                );
                 self.engine
                     .send(EngineCommand::SetLoopRegion(Some(LoopRegion { start, end })));
             }
-            _ => {
-                self.engine.send(EngineCommand::SetLoopRegion(None));
-            }
+            _ => self.engine.send(EngineCommand::SetLoopRegion(None)),
         }
     }
+
+    // ---------------------------------------------------------------------------
+    // View
+    // ---------------------------------------------------------------------------
 
     pub fn view(&self) -> Element<'_, Message> {
         let loaded = self.transport.is_some();
@@ -357,14 +482,41 @@ impl Rehear {
             .align_y(iced::alignment::Vertical::Center);
 
         // -- Search bar ------------------------------------------------------
-        let search_bar = row![
-            text_input("Search YouTube or enter file path...", &self.search_query)
-                .on_input(Message::SearchQueryChanged)
-                .on_submit(Message::SearchSubmit)
-                .width(Length::Fill),
-            button("Search").on_press(Message::SearchSubmit),
-        ]
-        .spacing(8);
+        let source_picker = pick_list(
+            ALL_SOURCES,
+            Some(self.search_source.clone()),
+            Message::SetSearchSource,
+        )
+        .width(100);
+
+        let search_placeholder = match self.search_source {
+            SearchSource::YouTube => "Search YouTube...",
+            SearchSource::File => "Browse for a local file",
+        };
+
+        let search_input = text_input(search_placeholder, &self.search_query)
+            .on_input(Message::SearchQueryChanged)
+            .on_submit(Message::SearchSubmit)
+            .width(Length::Fill);
+
+        let search_btn_label = if self.searching {
+            "Searching..."
+        } else {
+            match self.search_source {
+                SearchSource::YouTube => "Search",
+                SearchSource::File => "Browse",
+            }
+        };
+        let search_btn = if self.searching {
+            button(search_btn_label)
+        } else {
+            button(search_btn_label).on_press(Message::SearchSubmit)
+        };
+
+        let search_bar = row![source_picker, search_input, search_btn].spacing(8);
+
+        // -- Search results / status ----------------------------------------
+        let results_panel = self.build_results_panel();
 
         // -- Waveform placeholder --------------------------------------------
         let waveform = container(text("[ waveform ]"))
@@ -380,10 +532,7 @@ impl Rehear {
         } else {
             slider(0.0..=1.0, 0.0, |_| Message::Seek(0.0)).width(Length::Fill)
         };
-
-        // Loop region indicator: thin colored bar aligned with the seek slider.
         let loop_bar = self.build_loop_bar();
-
         let timeline = column![
             row![text(pos_str).width(120), seek]
                 .spacing(8)
@@ -419,29 +568,35 @@ impl Rehear {
             }
             _ => "Auto: --".into(),
         };
-
         let shift_label = if self.semitone_shift == 0 {
             "0 st".into()
         } else {
             format!("{:+} st", self.semitone_shift)
         };
-
         let pitch_panel = column![
             text("Pitch").size(14),
             row![
                 text("Source:").width(55),
                 pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
                     .width(60),
-                pick_list(ALL_SCALES, self.source_key.map(|k| k.scale), Message::SetSourceScale)
-                    .width(70),
+                pick_list(
+                    ALL_SCALES,
+                    self.source_key.map(|k| k.scale),
+                    Message::SetSourceScale
+                )
+                .width(70),
             ]
             .spacing(4),
             row![
                 text("Target:").width(55),
                 pick_list(ALL_KEYS, self.target_key.map(|k| k.root), Message::SetTargetRoot)
                     .width(60),
-                pick_list(ALL_SCALES, self.target_key.map(|k| k.scale), Message::SetTargetScale)
-                    .width(70),
+                pick_list(
+                    ALL_SCALES,
+                    self.target_key.map(|k| k.scale),
+                    Message::SetTargetScale
+                )
+                .width(70),
             ]
             .spacing(4),
             text(auto_shift_label),
@@ -474,7 +629,6 @@ impl Rehear {
         // -- Loop panel ------------------------------------------------------
         let loop_in_str = fmt_loop_time(self.loop_in);
         let loop_out_str = fmt_loop_time(self.loop_out);
-
         let loop_panel = column![
             text("Loop").size(14),
             row![
@@ -510,8 +664,12 @@ impl Rehear {
         // -- Count-in panel --------------------------------------------------
         let count_panel = column![
             text("Count-in").size(14),
-            button(if self.count_in_enabled { "Count-in: ON" } else { "Count-in: OFF" })
-                .on_press(Message::ToggleCountIn),
+            button(if self.count_in_enabled {
+                "Count-in: ON"
+            } else {
+                "Count-in: OFF"
+            })
+            .on_press(Message::ToggleCountIn),
             text(format!("Bars: {}", self.count_in_bars)),
         ]
         .spacing(5)
@@ -520,8 +678,16 @@ impl Rehear {
         let bottom_row = row![pitch_panel, tempo_panel, loop_panel, count_panel].spacing(16);
 
         container(
-            column![top_bar, search_bar, waveform, timeline, transport, bottom_row,]
-                .spacing(12),
+            column![
+                top_bar,
+                search_bar,
+                results_panel,
+                waveform,
+                timeline,
+                transport,
+                bottom_row,
+            ]
+            .spacing(12),
         )
         .padding(16)
         .width(Length::Fill)
@@ -529,8 +695,89 @@ impl Rehear {
         .into()
     }
 
-    /// Build a thin loop-region indicator bar sized to match the seek slider.
-    /// Returns an empty row when no loop region is defined or no track is loaded.
+    // ---------------------------------------------------------------------------
+    // View helpers
+    // ---------------------------------------------------------------------------
+
+    /// Build the search results panel (error / spinner / results list).
+    fn build_results_panel(&self) -> Element<'_, Message> {
+        // Error state (search or download)
+        if let Some(ref err) = self.search_error {
+            return container(
+                text(format!("Search error: {err}"))
+                    .style(|_theme: &iced::Theme| iced::widget::text::Style {
+                        color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
+                    })
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .into();
+        }
+
+        if let Some(ref err) = self.download_error {
+            return container(
+                text(format!("Download error: {err}"))
+                    .style(|_theme: &iced::Theme| iced::widget::text::Style {
+                        color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
+                    })
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .into();
+        }
+
+        if self.searching {
+            return text("Searching...").width(Length::Fill).into();
+        }
+
+        if self.search_results.is_empty() {
+            return row![].width(Length::Fill).into();
+        }
+
+        let items: Vec<Element<'_, Message>> = self
+            .search_results
+            .iter()
+            .map(|r| self.build_result_row(r))
+            .collect();
+
+        let list = column(items).spacing(4).width(Length::Fill);
+
+        scrollable(list)
+            .height(Length::Fixed(180.0))
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn build_result_row<'a>(&self, r: &'a SearchResult) -> Element<'a, Message> {
+        let is_downloading = self.downloading.as_deref() == Some(&r.id);
+        let btn = if is_downloading {
+            button("Downloading...")
+        } else if self.downloading.is_some() {
+            // Another download in progress -- disable this button.
+            button("Load")
+        } else {
+            button("Load").on_press(Message::DownloadStart(r.id.clone()))
+        };
+
+        let duration_text = r.fmt_duration();
+        let meta = text(format!("{} -- {}", r.channel, duration_text)).width(Length::Fill);
+
+        row![
+            column![
+                text(r.title.as_str()),
+                meta,
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            btn,
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center)
+        .padding(4)
+        .into()
+    }
+
+    /// Build the loop region indicator bar beneath the seek slider.
     fn build_loop_bar(&self) -> Element<'_, Message> {
         let dur = match self.transport.as_ref().filter(|t| t.duration > Duration::ZERO) {
             Some(t) => t.duration.as_secs_f64(),
@@ -546,15 +793,12 @@ impl Rehear {
             _ => return row![].width(Length::Fill).into(),
         };
 
-        // Convert normalized positions to FillPortion integers (out of 10000).
         let total: u16 = 10000;
         let left = (lo.clamp(0.0, 1.0) * total as f64) as u16;
-        let right_start = (hi.clamp(0.0, 1.0) * total as f64) as u16;
-        let mid = right_start.saturating_sub(left).max(1);
+        let right_end = (hi.clamp(0.0, 1.0) * total as f64) as u16;
+        let mid = right_end.saturating_sub(left).max(1);
         let right = total.saturating_sub(left.saturating_add(mid));
 
-        // The seek slider has ~128px label offset on the left (text width(120) + spacing 8).
-        // Replicate that offset so the bar aligns under the slider track.
         let bar = row![
             container(text(""))
                 .width(Length::FillPortion(left))
@@ -572,8 +816,8 @@ impl Rehear {
         ]
         .width(Length::Fill);
 
+        // Offset to align with the seek slider track (position label + spacing).
         row![
-            // Offset matching the position label width + spacing in the timeline row
             container(text("")).width(Length::Fixed(128.0)),
             bar,
         ]
@@ -596,16 +840,13 @@ fn fmt_position(transport: Option<&TransportStatus>) -> String {
     }
 }
 
-/// Format a loop in/out point as M:SS.mmm, or "--:--.---" if unset.
+/// Format a loop in/out point as `M:SS.mmm`, or `--:--.---` if unset.
 fn fmt_loop_time(t: Option<Duration>) -> String {
     match t {
         None => "--:--.---".into(),
         Some(d) => {
-            let total_ms = d.as_millis();
-            let mins = total_ms / 60000;
-            let secs = (total_ms % 60000) / 1000;
-            let ms = total_ms % 1000;
-            format!("{mins}:{secs:02}.{ms:03}")
+            let ms = d.as_millis();
+            format!("{}:{:02}.{:03}", ms / 60000, (ms % 60000) / 1000, ms % 1000)
         }
     }
 }
