@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod dsp;
+pub mod engine;
 pub mod music;
 pub mod source;
 pub mod transport;
 
+pub use engine::Engine;
 pub use music::{Key, MusicalKey, Scale};
 pub use transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub struct TransportStatus {
 /// Commands sent from the UI to the audio engine.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
+    /// Load and decode a local audio file.
+    LoadFile(PathBuf),
     Play,
     Pause,
     Stop,
