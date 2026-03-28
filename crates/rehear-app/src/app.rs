@@ -430,6 +430,8 @@ impl Rehear {
                 }
                 // If a target BPM was already set, apply the ratio now.
                 self.apply_bpm_ratio();
+                // Push updated BPM to engine for count-in.
+                self.sync_count_in();
             }
 
             Message::TargetBpmChanged(s) => {
@@ -483,6 +485,7 @@ impl Rehear {
                 self.loop_enabled = !self.loop_enabled;
                 debug!(enabled = self.loop_enabled, "loop toggled");
                 self.sync_loop_region();
+                self.sync_count_in();
             }
             Message::SetLoopDelay(ms) => {
                 debug!(ms, "loop delay changed");
@@ -499,10 +502,12 @@ impl Rehear {
             Message::ToggleCountIn => {
                 self.count_in_enabled = !self.count_in_enabled;
                 debug!(enabled = self.count_in_enabled, "count-in toggled");
+                self.sync_count_in();
             }
             Message::SetCountInBars(bars) => {
                 debug!(bars, "count-in bars changed");
                 self.count_in_bars = bars;
+                self.sync_count_in();
             }
         }
 
@@ -535,6 +540,18 @@ impl Rehear {
             }
             _ => self.engine.send(EngineCommand::SetLoopRegion(None)),
         }
+    }
+
+    /// Send current count-in configuration to the engine.
+    fn sync_count_in(&self) {
+        let bars = if self.count_in_enabled { self.count_in_bars } else { 0 };
+        let bpm = self.detected_bpm.unwrap_or(0.0);
+        self.engine.send(EngineCommand::SetCountIn {
+            bars,
+            on_loop: self.loop_enabled,
+            bpm,
+            beats_per_bar: 4,
+        });
     }
 
     /// If both detected and target BPM are set, compute and apply the tempo ratio.
@@ -797,7 +814,14 @@ impl Rehear {
                 "Count-in: OFF"
             })
             .on_press(Message::ToggleCountIn),
-            text(format!("Bars: {}", self.count_in_bars)),
+            row![
+                text("Bars:").width(40),
+                slider(1u8..=8u8, self.count_in_bars, Message::SetCountInBars)
+                    .width(Length::Fill),
+                text(format!("{}", self.count_in_bars)).width(20),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
         ]
         .spacing(5)
         .width(Length::Fill);

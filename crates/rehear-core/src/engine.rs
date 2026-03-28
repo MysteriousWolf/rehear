@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, error, info, warn};
 
-use crate::audio::decoder::decode_file;
+use crate::audio::decoder::{decode_file, DecodedAudio};
 use crate::audio::output::AudioOutput;
+use crate::dsp::click::generate_clicks;
 use crate::dsp::stretch::semitones_to_ratio;
 use crate::transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};
 
@@ -82,6 +83,15 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     let mut loop_delay = Duration::ZERO;
     // When Some, audio is silenced and we wait until this instant to restart.
     let mut loop_wait_until: Option<Instant> = None;
+    // Count-in state
+    let mut count_in_bars: u8 = 0;
+    let mut count_in_on_loop: bool = false;
+    let mut count_in_bpm: f64 = 0.0;
+    let mut count_in_beats_per_bar: u8 = 4;
+    // Active click-track output; None when no count-in is playing.
+    let mut count_in_output: Option<AudioOutput> = None;
+    // When true a count-in just finished and main playback should start.
+    let mut count_in_pending_play: bool = false;
     let mut last_status_log = Instant::now();
 
     loop {
@@ -98,6 +108,12 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                     &mut loop_region,
                     &mut loop_delay,
                     &mut loop_wait_until,
+                    &mut count_in_bars,
+                    &mut count_in_on_loop,
+                    &mut count_in_bpm,
+                    &mut count_in_beats_per_bar,
+                    &mut count_in_output,
+                    &mut count_in_pending_play,
                 ),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -107,11 +123,31 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
             }
         }
 
+        // When a count-in finishes, start main audio.
+        if count_in_pending_play {
+            if let Some(ref cio) = count_in_output {
+                if cio.is_at_end() {
+                    count_in_output = None;
+                    count_in_pending_play = false;
+                    if let Some(ref ao) = output {
+                        ao.play();
+                        info!("count-in finished, starting playback");
+                    }
+                }
+            } else {
+                // count_in_output was dropped externally; start main audio now.
+                count_in_pending_play = false;
+                if let Some(ref ao) = output {
+                    ao.play();
+                }
+            }
+        }
+
         if state == PlaybackState::Playing {
             // Check whether the playback position has reached the loop end.
             // Only fire once per boundary (loop_wait_until guards re-entry).
             if let (Some(region), Some(ao)) = (loop_region, &output) {
-                if loop_wait_until.is_none() && ao.position() >= region.end {
+                if loop_wait_until.is_none() && !count_in_pending_play && ao.position() >= region.end {
                     info!(
                         pos_secs = ao.position().as_secs_f64(),
                         end_secs = region.end.as_secs_f64(),
@@ -129,9 +165,24 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
             if let Some(until) = loop_wait_until {
                 if Instant::now() >= until {
                     loop_wait_until = None;
-                    if let Some(ref ao) = output {
-                        ao.play();
-                        info!("loop restarted");
+                    if count_in_on_loop && count_in_bars > 0 && count_in_bpm > 0.0 {
+                        count_in_output = start_count_in(
+                            count_in_bpm, count_in_bars, count_in_beats_per_bar,
+                        );
+                        if count_in_output.is_some() {
+                            count_in_pending_play = true;
+                            info!("count-in started for loop restart");
+                        } else {
+                            if let Some(ref ao) = output {
+                                ao.play();
+                            }
+                            info!("loop restarted");
+                        }
+                    } else {
+                        if let Some(ref ao) = output {
+                            ao.play();
+                            info!("loop restarted");
+                        }
                     }
                 }
             }
@@ -188,6 +239,12 @@ fn handle_command(
     loop_region: &mut Option<LoopRegion>,
     loop_delay: &mut Duration,
     loop_wait_until: &mut Option<Instant>,
+    count_in_bars: &mut u8,
+    count_in_on_loop: &mut bool,
+    count_in_bpm: &mut f64,
+    count_in_beats_per_bar: &mut u8,
+    count_in_output: &mut Option<AudioOutput>,
+    count_in_pending_play: &mut bool,
 ) {
     debug!(?cmd, "engine command");
 
@@ -223,28 +280,45 @@ fn handle_command(
         }
 
         EngineCommand::Play => match output {
-            Some(ao) => {
-                ao.play();
+            Some(_) => {
                 *state = PlaybackState::Playing;
-                info!("playback started");
+                if *count_in_bars > 0 && *count_in_bpm > 0.0 {
+                    *count_in_output = start_count_in(
+                        *count_in_bpm, *count_in_bars, *count_in_beats_per_bar,
+                    );
+                    if count_in_output.is_some() {
+                        *count_in_pending_play = true;
+                        info!(bars = *count_in_bars, bpm = *count_in_bpm, "count-in started");
+                    } else {
+                        output.as_ref().unwrap().play();
+                        info!("playback started");
+                    }
+                } else {
+                    output.as_ref().unwrap().play();
+                    info!("playback started");
+                }
             }
             None => warn!("play command received but no track is loaded"),
         },
 
         EngineCommand::Pause => {
+            *count_in_output = None;
+            *count_in_pending_play = false;
             if let Some(ao) = output {
                 ao.pause();
                 *state = PlaybackState::Paused;
-                *loop_wait_until = None; // cancel any pending loop delay
+                *loop_wait_until = None;
                 debug!("playback paused");
             }
         }
 
         EngineCommand::Stop => {
+            *count_in_output = None;
+            *count_in_pending_play = false;
             if let Some(ao) = output {
                 ao.stop();
                 *state = PlaybackState::Stopped;
-                *loop_wait_until = None; // cancel any pending loop delay
+                *loop_wait_until = None;
                 debug!("playback stopped");
             }
         }
@@ -297,8 +371,45 @@ fn handle_command(
             *loop_delay = delay;
         }
 
-        EngineCommand::SetCountIn { .. } => {
-            debug!(?cmd, "command not yet implemented");
+        EngineCommand::SetCountIn { bars, on_loop, bpm, beats_per_bar } => {
+            *count_in_bars = bars;
+            *count_in_on_loop = on_loop;
+            *count_in_bpm = bpm;
+            *count_in_beats_per_bar = beats_per_bar;
+            debug!(bars, on_loop, bpm, beats_per_bar, "count-in configured");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Count-in helper
+// ---------------------------------------------------------------------------
+
+/// Generate a click track and open an AudioOutput for it.
+/// Returns None if the click track is empty or the output fails to open.
+fn start_count_in(bpm: f64, bars: u8, beats_per_bar: u8) -> Option<AudioOutput> {
+    const CLICK_SR: u32 = 44100;
+    let click_samples = generate_clicks(bpm, bars, beats_per_bar, CLICK_SR);
+    if click_samples.is_empty() {
+        return None;
+    }
+    let total_frames = click_samples.len();
+    let duration = std::time::Duration::from_secs_f64(total_frames as f64 / CLICK_SR as f64);
+    let audio = DecodedAudio {
+        samples: std::sync::Arc::new(click_samples),
+        sample_rate: CLICK_SR,
+        channels: 1,
+        duration,
+        peaks: vec![],
+    };
+    match AudioOutput::new(&audio) {
+        Ok(ao) => {
+            ao.play();
+            Some(ao)
+        }
+        Err(e) => {
+            error!(err = %e, "failed to open count-in audio output");
+            None
         }
     }
 }

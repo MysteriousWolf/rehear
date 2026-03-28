@@ -41,5 +41,5 @@ pub enum EngineCommand {
     /// Silence gap inserted at the loop boundary.
     SetLoopDelay(Duration),
     /// Count-in click configuration.
-    SetCountIn { bars: u8, on_loop: bool },
+    SetCountIn { bars: u8, on_loop: bool, bpm: f64, beats_per_bar: u8 },
 }
