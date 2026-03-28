@@ -1,3 +1,5 @@
+use tracing::instrument;
+
 /// Chromatic pitch class, enharmonics collapsed to sharps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -17,6 +19,7 @@ pub enum Key {
 
 impl Key {
     /// Semitone index in [0, 11], C = 0.
+    #[instrument(level = "trace")]
     pub fn semitone(self) -> i8 {
         match self {
             Key::C => 0,
@@ -48,6 +51,7 @@ pub struct MusicalKey {
 }
 
 impl MusicalKey {
+    #[instrument(level = "trace")]
     pub fn new(root: Key, scale: Scale) -> Self {
         Self { root, scale }
     }
@@ -55,6 +59,7 @@ impl MusicalKey {
 
 /// Returns the shortest semitone transposition from `from` to `to`.
 /// Result is in [-6, 6]; ties (tritone) resolve to +6.
+#[instrument(level = "debug")]
 pub fn semitone_distance(from: &MusicalKey, to: &MusicalKey) -> i8 {
     let diff = (to.root.semitone() - from.root.semitone()).rem_euclid(12);
     // Map [0, 11] -> [-5, 6]: prefer up for the tritone (+6)
