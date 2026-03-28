@@ -6,6 +6,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::decoder::decode_file;
 use crate::audio::output::AudioOutput;
+use crate::dsp::stretch::semitones_to_ratio;
 use crate::transport::{EngineCommand, PlaybackState, TransportStatus};
 
 /// Handle to the background audio engine.
@@ -73,13 +74,23 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     let mut output: Option<AudioOutput> = None;
     let mut state = PlaybackState::Stopped;
     let mut duration = Duration::ZERO;
+    // Persisted DSP settings, applied to new AudioOutput instances on load.
+    let mut pitch_shift: i8 = 0;
+    let mut tempo_ratio: f64 = 1.0;
     let mut last_status_log = Instant::now();
 
     loop {
         // Drain all pending commands before sleeping.
         loop {
             match cmd_rx.try_recv() {
-                Ok(cmd) => handle_command(cmd, &mut output, &mut state, &mut duration),
+                Ok(cmd) => handle_command(
+                    cmd,
+                    &mut output,
+                    &mut state,
+                    &mut duration,
+                    &mut pitch_shift,
+                    &mut tempo_ratio,
+                ),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     info!("engine command channel closed, shutting down");
@@ -127,12 +138,13 @@ fn handle_command(
     output: &mut Option<AudioOutput>,
     state: &mut PlaybackState,
     duration: &mut Duration,
+    pitch_shift: &mut i8,
+    tempo_ratio: &mut f64,
 ) {
     debug!(?cmd, "engine command");
 
     match cmd {
         EngineCommand::LoadFile(path) => {
-            // Drop the old output stream before decoding.
             *output = None;
             *state = PlaybackState::Stopped;
             *duration = Duration::ZERO;
@@ -143,7 +155,15 @@ fn handle_command(
                     *duration = audio.duration;
                     match AudioOutput::new(&audio) {
                         Ok(ao) => {
-                            info!(duration_secs = audio.duration.as_secs_f64(), "track loaded");
+                            // Apply persisted DSP settings immediately.
+                            ao.set_pitch_scale(semitones_to_ratio(*pitch_shift));
+                            ao.set_time_ratio(*tempo_ratio);
+                            info!(
+                                duration_secs = audio.duration.as_secs_f64(),
+                                pitch_shift,
+                                tempo_ratio,
+                                "track loaded"
+                            );
                             *output = Some(ao);
                         }
                         Err(e) => error!(err = %e, "failed to open audio output"),
@@ -185,9 +205,24 @@ fn handle_command(
             }
         }
 
-        EngineCommand::SetPitchShift(_)
-        | EngineCommand::SetTempoRatio(_)
-        | EngineCommand::SetLoopRegion(_)
+        EngineCommand::SetPitchShift(semitones) => {
+            *pitch_shift = semitones;
+            let scale = semitones_to_ratio(semitones);
+            info!(semitones, scale, "pitch shift updated");
+            if let Some(ao) = output {
+                ao.set_pitch_scale(scale);
+            }
+        }
+
+        EngineCommand::SetTempoRatio(ratio) => {
+            *tempo_ratio = ratio;
+            info!(ratio, "tempo ratio updated");
+            if let Some(ao) = output {
+                ao.set_time_ratio(ratio);
+            }
+        }
+
+        EngineCommand::SetLoopRegion(_)
         | EngineCommand::SetLoopDelay(_)
         | EngineCommand::SetCountIn { .. } => {
             debug!(?cmd, "command not yet implemented");

@@ -6,5 +6,5 @@ pub mod source;
 pub mod transport;
 
 pub use engine::Engine;
-pub use music::{Key, MusicalKey, Scale};
+pub use music::{semitone_distance, Key, MusicalKey, Scale, ALL_KEYS, ALL_SCALES};
 pub use transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};
