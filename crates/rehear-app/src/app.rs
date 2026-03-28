@@ -7,8 +7,9 @@ use iced::widget::{
 };
 use iced::{Background, Color, Element, Length, Subscription, Task};
 use rehear_core::{
-    semitone_distance, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
-    PlaybackState, Scale, SearchResult, TransportStatus, ALL_KEYS, ALL_SCALES,
+    analyze_bpm_from_path, semitone_distance, source::youtube, Engine, EngineCommand, Key,
+    LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, TransportStatus, ALL_KEYS,
+    ALL_SCALES,
 };
 use tracing::{debug, info};
 
@@ -40,6 +41,8 @@ const ALL_SOURCES: &[SearchSource] = &[SearchSource::File, SearchSource::YouTube
 pub struct Rehear {
     engine: Engine,
     track_name: Option<String>,
+    /// Path of the most recently loaded file -- used for BPM analysis.
+    current_path: Option<PathBuf>,
     loading: bool,
     last_seek: Option<Instant>,
 
@@ -59,8 +62,19 @@ pub struct Rehear {
     target_key: Option<MusicalKey>,
     /// Manual semitone shift in [-12, 12]. Auto-filled from key pair when both are set.
     semitone_shift: i32,
-    /// Playback speed ratio: 1.0 = original, 0.75 = 75% speed, 2.0 = double speed.
+    /// Playback speed multiplier. Updated by slider, BPM ratio, and tap tempo.
     tempo_ratio: f64,
+
+    // BPM
+    /// BPM detected by analysis or manually set via tap tempo.
+    detected_bpm: Option<f64>,
+    detecting_bpm: bool,
+    /// User's desired playback BPM (derived from target_bpm_str).
+    target_bpm: Option<f64>,
+    /// Raw text in the target BPM input box.
+    target_bpm_str: String,
+    /// Timestamps of recent Tap Tempo button presses.
+    tap_times: Vec<Instant>,
 
     // Loop
     loop_enabled: bool,
@@ -120,6 +134,9 @@ pub enum Message {
 
     // Tempo controls
     SetTempoRatio(f64),
+    BpmDetected(Option<f64>),
+    TargetBpmChanged(String),
+    TapTempo,
 
     // Loop
     SetLoopIn,
@@ -145,6 +162,7 @@ impl Rehear {
         let state = Self {
             engine,
             track_name: None,
+            current_path: None,
             loading: false,
             last_seek: None,
             search_source: SearchSource::YouTube,
@@ -159,6 +177,11 @@ impl Rehear {
             target_key: None,
             semitone_shift: 0,
             tempo_ratio: 1.0,
+            detected_bpm: None,
+            detecting_bpm: false,
+            target_bpm: None,
+            target_bpm_str: String::new(),
+            tap_times: Vec::new(),
             loop_enabled: false,
             loop_in: None,
             loop_out: None,
@@ -203,9 +226,12 @@ impl Rehear {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string);
+                self.current_path = Some(path.clone());
                 self.loading = true;
                 self.transport = None;
                 self.playback_pos = 0.0;
+                self.detected_bpm = None;
+                self.detecting_bpm = false;
                 info!(name = ?self.track_name, "file selected");
                 self.engine.send(EngineCommand::LoadFile(path));
             }
@@ -224,6 +250,22 @@ impl Rehear {
                             duration = format!("{}:{:02}", secs / 60, secs % 60),
                             "track ready"
                         );
+                        // Kick off async BPM detection once the track is loaded.
+                        if let Some(path) = self.current_path.clone() {
+                            self.detecting_bpm = true;
+                            self.detected_bpm = None;
+                            return Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        analyze_bpm_from_path(&path)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                },
+                                Message::BpmDetected,
+                            );
+                        }
                     }
 
                     let seeking = self
@@ -270,17 +312,12 @@ impl Rehear {
                 self.search_results.clear();
                 self.search_error = None;
             }
-
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
             }
-
             Message::SearchSubmit => {
                 match self.search_source {
-                    SearchSource::File => {
-                        // Delegate to the file dialog.
-                        return self.update(Message::LoadFile);
-                    }
+                    SearchSource::File => return self.update(Message::LoadFile),
                     SearchSource::YouTube => {
                         if self.search_query.trim().is_empty() || self.searching {
                             return Task::none();
@@ -300,14 +337,12 @@ impl Rehear {
                     }
                 }
             }
-
             Message::SearchResultsReceived(results) => {
                 info!(count = results.len(), "search results received");
                 self.searching = false;
                 self.search_results = results;
                 self.search_error = None;
             }
-
             Message::SearchFailed(err) => {
                 self.searching = false;
                 self.search_error = Some(err.clone());
@@ -317,7 +352,7 @@ impl Rehear {
             // -- YouTube download -------------------------------------------
             Message::DownloadStart(video_id) => {
                 if self.downloading.is_some() {
-                    return Task::none(); // one download at a time
+                    return Task::none();
                 }
                 self.downloading = Some(video_id.clone());
                 self.download_error = None;
@@ -331,21 +366,21 @@ impl Rehear {
                     },
                 );
             }
-
             Message::DownloadComplete(path) => {
                 info!(path = %path.display(), "download complete, loading file");
                 self.downloading = None;
-                // Reuse the file-load path.
                 self.track_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string);
+                self.current_path = Some(path.clone());
                 self.loading = true;
                 self.transport = None;
                 self.playback_pos = 0.0;
+                self.detected_bpm = None;
+                self.detecting_bpm = false;
                 self.engine.send(EngineCommand::LoadFile(path));
             }
-
             Message::DownloadFailed(err) => {
                 self.download_error = Some(err.clone());
                 self.downloading = None;
@@ -379,11 +414,52 @@ impl Rehear {
                 self.engine.send(EngineCommand::SetPitchShift(shift as i8));
             }
 
-            // -- Tempo control ---------------------------------------------
+            // -- Tempo controls --------------------------------------------
             Message::SetTempoRatio(ratio) => {
                 debug!(ratio, "tempo ratio changed");
                 self.tempo_ratio = ratio;
                 self.engine.send(EngineCommand::SetTempoRatio(ratio));
+            }
+
+            Message::BpmDetected(bpm) => {
+                self.detecting_bpm = false;
+                self.detected_bpm = bpm;
+                match bpm {
+                    Some(b) => info!(bpm = b, "BPM detection complete"),
+                    None => info!("BPM detection returned no result"),
+                }
+                // If a target BPM was already set, apply the ratio now.
+                self.apply_bpm_ratio();
+            }
+
+            Message::TargetBpmChanged(s) => {
+                self.target_bpm_str = s.clone();
+                // Accept values in [20, 400]; clear on invalid input.
+                self.target_bpm = s.trim().parse::<f64>().ok().filter(|&b| b >= 20.0 && b <= 400.0);
+                self.apply_bpm_ratio();
+            }
+
+            Message::TapTempo => {
+                let now = Instant::now();
+                // Discard taps older than 3 s (new phrase or user paused).
+                self.tap_times.retain(|t| t.elapsed() < Duration::from_secs(3));
+                self.tap_times.push(now);
+
+                if self.tap_times.len() >= 2 {
+                    let intervals: Vec<f64> = self
+                        .tap_times
+                        .windows(2)
+                        .map(|w| w[1].duration_since(w[0]).as_secs_f64())
+                        .collect();
+                    let avg = intervals.iter().sum::<f64>() / intervals.len() as f64;
+                    if avg > 0.0 {
+                        let bpm = (60.0 / avg * 10.0).round() / 10.0; // one decimal
+                        info!(bpm, taps = self.tap_times.len(), "tap tempo");
+                        self.detected_bpm = Some(bpm);
+                        self.detecting_bpm = false;
+                        self.apply_bpm_ratio();
+                    }
+                }
             }
 
             // -- Loop / count-in -------------------------------------------
@@ -433,6 +509,10 @@ impl Rehear {
         Task::none()
     }
 
+    // ---------------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------------
+
     fn apply_key_shift(&mut self) {
         if let (Some(src), Some(tgt)) = (self.source_key, self.target_key) {
             let shift = semitone_distance(&src, &tgt);
@@ -442,8 +522,6 @@ impl Rehear {
         }
     }
 
-    /// Send the current loop region to the engine.
-    /// Sends None when loop is disabled or either endpoint is missing.
     fn sync_loop_region(&mut self) {
         if !self.loop_enabled {
             self.engine.send(EngineCommand::SetLoopRegion(None));
@@ -456,6 +534,18 @@ impl Rehear {
                     .send(EngineCommand::SetLoopRegion(Some(LoopRegion { start, end })));
             }
             _ => self.engine.send(EngineCommand::SetLoopRegion(None)),
+        }
+    }
+
+    /// If both detected and target BPM are set, compute and apply the tempo ratio.
+    fn apply_bpm_ratio(&mut self) {
+        if let (Some(src), Some(tgt)) = (self.detected_bpm, self.target_bpm) {
+            if src > 0.0 {
+                let ratio = (tgt / src).clamp(0.25, 2.0);
+                debug!(src, tgt, ratio, "BPM ratio applied");
+                self.tempo_ratio = ratio;
+                self.engine.send(EngineCommand::SetTempoRatio(ratio));
+            }
         }
     }
 
@@ -493,7 +583,6 @@ impl Rehear {
             SearchSource::YouTube => "Search YouTube...",
             SearchSource::File => "Browse for a local file",
         };
-
         let search_input = text_input(search_placeholder, &self.search_query)
             .on_input(Message::SearchQueryChanged)
             .on_submit(Message::SearchSubmit)
@@ -512,7 +601,6 @@ impl Rehear {
         } else {
             button(search_btn_label).on_press(Message::SearchSubmit)
         };
-
         let search_bar = row![source_picker, search_input, search_btn].spacing(8);
 
         // -- Search results / status ----------------------------------------
@@ -525,7 +613,7 @@ impl Rehear {
             .center_x(Length::Fill)
             .center_y(Length::Fill);
 
-        // -- Timeline (position + seek slider) --------------------------------
+        // -- Timeline --------------------------------------------------------
         let pos_str = fmt_position(self.transport.as_ref());
         let seek = if loaded {
             slider(0.0..=1.0, self.playback_pos, Message::Seek).width(Length::Fill)
@@ -562,10 +650,7 @@ impl Rehear {
 
         // -- Pitch panel -----------------------------------------------------
         let auto_shift_label = match (self.source_key, self.target_key) {
-            (Some(src), Some(tgt)) => {
-                let d = semitone_distance(&src, &tgt);
-                format!("Auto: {d:+} st")
-            }
+            (Some(src), Some(tgt)) => format!("Auto: {:+} st", semitone_distance(&src, &tgt)),
             _ => "Auto: --".into(),
         };
         let shift_label = if self.semitone_shift == 0 {
@@ -612,9 +697,51 @@ impl Rehear {
         .width(Length::Fill);
 
         // -- Tempo panel -----------------------------------------------------
+        let detected_label = match (self.detecting_bpm, self.detected_bpm) {
+            (true, _) => "Detecting...".into(),
+            (false, Some(bpm)) => format!("{bpm:.1} BPM"),
+            (false, None) => "-- BPM".into(),
+        };
+
+        // "Currently: X.X BPM" when we know the source BPM.
+        let currently_label = self.detected_bpm.map(|src| {
+            let playing_bpm = (src * self.tempo_ratio * 10.0).round() / 10.0;
+            format!("Playing: {playing_bpm:.1} BPM")
+        });
+
         let tempo_pct = (self.tempo_ratio * 100.0).round() as u32;
+
+        let tap_btn = button("Tap").on_press(Message::TapTempo);
+
+        let derived_ratio_label = match (self.detected_bpm, self.target_bpm) {
+            (Some(src), Some(tgt)) if src > 0.0 => {
+                format!("-> {:.2}x", (tgt / src).clamp(0.25, 2.0))
+            }
+            _ => String::new(),
+        };
+        let currently_row: Element<'_, Message> = match currently_label {
+            Some(label) => text(label).into(),
+            None => text("").into(),
+        };
         let tempo_panel = column![
-            text("Tempo").size(14),
+            row![
+                text("Tempo").size(14),
+                text(detected_label).width(Length::Fill),
+                tap_btn,
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                text("Target:").width(55),
+                text_input("-- BPM", &self.target_bpm_str)
+                    .on_input(Message::TargetBpmChanged)
+                    .width(70),
+                text("BPM").width(30),
+                text(derived_ratio_label),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+            currently_row,
             row![
                 slider(0.25..=2.0, self.tempo_ratio, Message::SetTempoRatio)
                     .step(0.01)
@@ -699,37 +826,26 @@ impl Rehear {
     // View helpers
     // ---------------------------------------------------------------------------
 
-    /// Build the search results panel (error / spinner / results list).
     fn build_results_panel(&self) -> Element<'_, Message> {
-        // Error state (search or download)
+        let error_style = |_theme: &iced::Theme| iced::widget::text::Style {
+            color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
+        };
+
         if let Some(ref err) = self.search_error {
-            return container(
-                text(format!("Search error: {err}"))
-                    .style(|_theme: &iced::Theme| iced::widget::text::Style {
-                        color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
-                    })
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .into();
+            return text(format!("Search error: {err}"))
+                .style(error_style)
+                .width(Length::Fill)
+                .into();
         }
-
         if let Some(ref err) = self.download_error {
-            return container(
-                text(format!("Download error: {err}"))
-                    .style(|_theme: &iced::Theme| iced::widget::text::Style {
-                        color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
-                    })
-                    .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .into();
+            return text(format!("Download error: {err}"))
+                .style(error_style)
+                .width(Length::Fill)
+                .into();
         }
-
         if self.searching {
             return text("Searching...").width(Length::Fill).into();
         }
-
         if self.search_results.is_empty() {
             return row![].width(Length::Fill).into();
         }
@@ -740,9 +856,7 @@ impl Rehear {
             .map(|r| self.build_result_row(r))
             .collect();
 
-        let list = column(items).spacing(4).width(Length::Fill);
-
-        scrollable(list)
+        scrollable(column(items).spacing(4).width(Length::Fill))
             .height(Length::Fixed(180.0))
             .width(Length::Fill)
             .into()
@@ -753,19 +867,15 @@ impl Rehear {
         let btn = if is_downloading {
             button("Downloading...")
         } else if self.downloading.is_some() {
-            // Another download in progress -- disable this button.
             button("Load")
         } else {
             button("Load").on_press(Message::DownloadStart(r.id.clone()))
         };
 
-        let duration_text = r.fmt_duration();
-        let meta = text(format!("{} -- {}", r.channel, duration_text)).width(Length::Fill);
-
         row![
             column![
                 text(r.title.as_str()),
-                meta,
+                text(format!("{} -- {}", r.channel, r.fmt_duration())).width(Length::Fill),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -777,7 +887,6 @@ impl Rehear {
         .into()
     }
 
-    /// Build the loop region indicator bar beneath the seek slider.
     fn build_loop_bar(&self) -> Element<'_, Message> {
         let dur = match self.transport.as_ref().filter(|t| t.duration > Duration::ZERO) {
             Some(t) => t.duration.as_secs_f64(),
@@ -816,7 +925,6 @@ impl Rehear {
         ]
         .width(Length::Fill);
 
-        // Offset to align with the seek slider track (position label + spacing).
         row![
             container(text("")).width(Length::Fixed(128.0)),
             bar,
@@ -840,7 +948,6 @@ fn fmt_position(transport: Option<&TransportStatus>) -> String {
     }
 }
 
-/// Format a loop in/out point as `M:SS.mmm`, or `--:--.---` if unset.
 fn fmt_loop_time(t: Option<Duration>) -> String {
     match t {
         None => "--:--.---".into(),
