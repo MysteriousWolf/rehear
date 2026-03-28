@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rehear-core",
+    "crates/rehear-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Matej Pevec <matej2000@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/MysteriousWolf/rehear"
+description = "re-hear. rehearse. repeat. A musician's practice workbench."

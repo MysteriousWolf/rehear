@@ -1,0 +1,20 @@
+[package]
+name = "rehear-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Iced GUI application for rehear."
+
+[[bin]]
+name = "rehear"
+path = "src/main.rs"
+
+[dependencies]
+rehear-core = { path = "../rehear-core" }
+iced = { version = "0.14", features = ["canvas", "tokio", "image"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
