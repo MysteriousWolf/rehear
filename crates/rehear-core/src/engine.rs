@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use tracing::{debug, error, info, warn};
 
+use std::sync::Arc;
+
 use crate::audio::decoder::{decode_file, DecodedAudio};
 use crate::audio::output::AudioOutput;
 use crate::dsp::click::generate_clicks;
 use crate::dsp::stretch::semitones_to_ratio;
-use crate::transport::{EngineCommand, LoopRegion, PlaybackState, TransportStatus};
+use crate::transport::{EngineCommand, LoadedPayload, LoopRegion, PlaybackState, TransportStatus};
 
 /// Handle to the background audio engine.
 /// Drop this to shut down the engine thread (command channel closes).
@@ -48,14 +50,17 @@ impl Engine {
         self.status_rx.clone()
     }
 
-    /// Drain all pending status messages and return the most recent one.
-    /// Call this from the UI thread on every tick to get the latest engine state.
-    pub fn drain_status(&self) -> Option<TransportStatus> {
-        let mut latest = None;
+    /// Drain all pending status messages in arrival order.
+    ///
+    /// Returns a `Vec` rather than the most-recent-only so that a `TrackLoaded`
+    /// payload (present at most once, right after a file loads) is never
+    /// silently discarded by a flood of position ticks.
+    pub fn drain_status(&self) -> Vec<TransportStatus> {
+        let mut statuses = Vec::new();
         while let Ok(s) = self.status_rx.try_recv() {
-            latest = Some(s);
+            statuses.push(s);
         }
-        latest
+        statuses
     }
 }
 
@@ -98,23 +103,27 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
         // Drain all pending commands before sleeping.
         loop {
             match cmd_rx.try_recv() {
-                Ok(cmd) => handle_command(
-                    cmd,
-                    &mut output,
-                    &mut state,
-                    &mut duration,
-                    &mut pitch_shift,
-                    &mut tempo_ratio,
-                    &mut loop_region,
-                    &mut loop_delay,
-                    &mut loop_wait_until,
-                    &mut count_in_bars,
-                    &mut count_in_on_loop,
-                    &mut count_in_bpm,
-                    &mut count_in_beats_per_bar,
-                    &mut count_in_output,
-                    &mut count_in_pending_play,
-                ),
+                Ok(cmd) => {
+                    if let Some(one_shot) = handle_command(
+                        cmd,
+                        &mut output,
+                        &mut state,
+                        &mut duration,
+                        &mut pitch_shift,
+                        &mut tempo_ratio,
+                        &mut loop_region,
+                        &mut loop_delay,
+                        &mut loop_wait_until,
+                        &mut count_in_bars,
+                        &mut count_in_on_loop,
+                        &mut count_in_bpm,
+                        &mut count_in_beats_per_bar,
+                        &mut count_in_output,
+                        &mut count_in_pending_play,
+                    ) {
+                        let _ = status_tx.send(one_shot);
+                    }
+                }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     info!("engine command channel closed, shutting down");
@@ -211,6 +220,7 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                 state,
                 position: ao.position(),
                 duration,
+                loaded: None,
             };
             let _ = status_tx.send(status);
 
@@ -229,6 +239,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     }
 }
 
+/// Returns `Some(status)` when a one-shot status should be sent immediately
+/// (currently only on successful `LoadFile`).
 fn handle_command(
     cmd: EngineCommand,
     output: &mut Option<AudioOutput>,
@@ -245,7 +257,7 @@ fn handle_command(
     count_in_beats_per_bar: &mut u8,
     count_in_output: &mut Option<AudioOutput>,
     count_in_pending_play: &mut bool,
-) {
+) -> Option<TransportStatus> {
     debug!(?cmd, "engine command");
 
     match cmd {
@@ -261,7 +273,6 @@ fn handle_command(
                     *duration = audio.duration;
                     match AudioOutput::new(&audio) {
                         Ok(ao) => {
-                            // Apply persisted DSP settings immediately.
                             ao.set_pitch_scale(semitones_to_ratio(*pitch_shift));
                             ao.set_time_ratio(*tempo_ratio);
                             info!(
@@ -270,7 +281,19 @@ fn handle_command(
                                 tempo_ratio,
                                 "track loaded"
                             );
+                            // Capture peak data before consuming audio into output.
+                            let one_shot = TransportStatus {
+                                state: PlaybackState::Stopped,
+                                position: Duration::ZERO,
+                                duration: audio.duration,
+                                loaded: Some(LoadedPayload {
+                                    sample_rate: audio.sample_rate,
+                                    channels: audio.channels,
+                                    peaks: Arc::new(audio.peaks.clone()),
+                                }),
+                            };
                             *output = Some(ao);
+                            return Some(one_shot);
                         }
                         Err(e) => error!(err = %e, "failed to open audio output"),
                     }
@@ -379,6 +402,8 @@ fn handle_command(
             debug!(bars, on_loop, bpm, beats_per_bar, "count-in configured");
         }
     }
+
+    None
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,12 +16,27 @@ pub struct LoopRegion {
     pub end: Duration,
 }
 
-/// Snapshot of engine state sent to the UI.
+/// Peak data sent once after a track is decoded.
+#[derive(Debug, Clone)]
+pub struct LoadedPayload {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Min/max pairs: one per `rehear_core::audio::decoder::PEAK_WINDOW` interleaved samples.
+    pub peaks: Arc<Vec<(f32, f32)>>,
+}
+
+/// Snapshot of engine state sent to the UI at ~30 Hz.
+///
+/// `loaded` is `Some` exactly once -- on the message immediately following a
+/// successful `LoadFile`, so the UI can pick up waveform peak data without a
+/// separate channel.
 #[derive(Debug, Clone)]
 pub struct TransportStatus {
     pub state: PlaybackState,
     pub position: Duration,
     pub duration: Duration,
+    /// Present only on the first status message after a track loads.
+    pub loaded: Option<LoadedPayload>,
 }
 
 /// Commands sent from the UI to the audio engine.

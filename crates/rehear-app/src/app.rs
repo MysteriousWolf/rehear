@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::widget::{
@@ -12,6 +13,8 @@ use rehear_core::{
     ALL_SCALES,
 };
 use tracing::{debug, info};
+
+use crate::widgets::waveform;
 
 // ---------------------------------------------------------------------------
 // Source selector
@@ -89,6 +92,12 @@ pub struct Rehear {
     /// Normalized playback position in [0.0, 1.0].
     playback_pos: f64,
     transport: Option<TransportStatus>,
+
+    // Waveform
+    /// Peak data received once when a track loads; None until a track is loaded.
+    peaks: Option<Arc<Vec<(f32, f32)>>>,
+    /// Time under the hover cursor; displayed below the waveform.
+    waveform_hover: Option<Duration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +155,16 @@ pub enum Message {
     ClearLoop,
     ToggleCountIn,
     SetCountInBars(u8),
+
+    // Waveform widget
+    /// Seek to normalised [0,1] position from waveform click.
+    WaveformSeek(f64),
+    /// Shift+click on waveform sets loop-in.
+    WaveformSetLoopIn(f64),
+    /// Alt+click on waveform sets loop-out.
+    WaveformSetLoopOut(f64),
+    /// Hover time (None = cursor left).
+    WaveformHover(Option<Duration>),
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +209,8 @@ impl Rehear {
             count_in_bars: 1,
             playback_pos: 0.0,
             transport: None,
+            peaks: None,
+            waveform_hover: None,
         };
         (state, Task::none())
     }
@@ -232,6 +253,8 @@ impl Rehear {
                 self.playback_pos = 0.0;
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
+                self.peaks = None;
+                self.waveform_hover = None;
                 info!(name = ?self.track_name, "file selected");
                 self.engine.send(EngineCommand::LoadFile(path));
             }
@@ -242,29 +265,34 @@ impl Rehear {
 
             // -- 30 Hz status drain -----------------------------------------
             Message::StatusTick => {
-                if let Some(status) = self.engine.drain_status() {
-                    if self.loading && status.duration > Duration::ZERO {
+                let mut bpm_task: Option<Task<Message>> = None;
+
+                for status in self.engine.drain_status() {
+                    // Pick up peak data emitted once after a successful file load.
+                    if let Some(loaded) = &status.loaded {
+                        self.peaks = Some(Arc::clone(&loaded.peaks));
                         self.loading = false;
                         let secs = status.duration.as_secs();
                         info!(
                             duration = format!("{}:{:02}", secs / 60, secs % 60),
                             "track ready"
                         );
-                        // Kick off async BPM detection once the track is loaded.
-                        if let Some(path) = self.current_path.clone() {
-                            self.detecting_bpm = true;
-                            self.detected_bpm = None;
-                            return Task::perform(
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        analyze_bpm_from_path(&path)
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                },
-                                Message::BpmDetected,
-                            );
+                        if bpm_task.is_none() {
+                            if let Some(path) = self.current_path.clone() {
+                                self.detecting_bpm = true;
+                                self.detected_bpm = None;
+                                bpm_task = Some(Task::perform(
+                                    async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            analyze_bpm_from_path(&path)
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    },
+                                    Message::BpmDetected,
+                                ));
+                            }
                         }
                     }
 
@@ -277,6 +305,10 @@ impl Rehear {
                     }
 
                     self.transport = Some(status);
+                }
+
+                if let Some(task) = bpm_task {
+                    return task;
                 }
             }
 
@@ -379,6 +411,8 @@ impl Rehear {
                 self.playback_pos = 0.0;
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
+                self.peaks = None;
+                self.waveform_hover = None;
                 self.engine.send(EngineCommand::LoadFile(path));
             }
             Message::DownloadFailed(err) => {
@@ -509,6 +543,34 @@ impl Rehear {
                 self.count_in_bars = bars;
                 self.sync_count_in();
             }
+
+            // -- Waveform widget --------------------------------------------
+            Message::WaveformSeek(norm) => {
+                return self.update(Message::Seek(norm));
+            }
+            Message::WaveformSetLoopIn(norm) => {
+                if let Some(ref t) = self.transport {
+                    if t.duration > Duration::ZERO {
+                        self.loop_in =
+                            Some(Duration::from_secs_f64(norm * t.duration.as_secs_f64()));
+                        self.sync_loop_region();
+                        debug!(norm, "waveform loop-in set");
+                    }
+                }
+            }
+            Message::WaveformSetLoopOut(norm) => {
+                if let Some(ref t) = self.transport {
+                    if t.duration > Duration::ZERO {
+                        self.loop_out =
+                            Some(Duration::from_secs_f64(norm * t.duration.as_secs_f64()));
+                        self.sync_loop_region();
+                        debug!(norm, "waveform loop-out set");
+                    }
+                }
+            }
+            Message::WaveformHover(t) => {
+                self.waveform_hover = t;
+            }
         }
 
         Task::none()
@@ -623,14 +685,27 @@ impl Rehear {
         // -- Search results / status ----------------------------------------
         let results_panel = self.build_results_panel();
 
-        // -- Waveform placeholder --------------------------------------------
-        let waveform = container(text("[ waveform ]"))
-            .width(Length::Fill)
-            .height(100)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill);
+        // -- Waveform canvas -------------------------------------------------
+        let (dur, pos) = self
+            .transport
+            .as_ref()
+            .map(|t| (t.duration, t.position))
+            .unwrap_or((Duration::ZERO, Duration::ZERO));
+
+        let waveform: Element<'_, Message> = waveform::new(
+            self.peaks.clone(),
+            dur,
+            pos,
+            self.loop_in,
+            self.loop_out,
+            Message::WaveformSeek,
+            Message::WaveformSetLoopIn,
+            Message::WaveformSetLoopOut,
+            Message::WaveformHover,
+        );
 
         // -- Timeline --------------------------------------------------------
+        let hover_str = self.waveform_hover.map(fmt_duration_ms).unwrap_or_default();
         let pos_str = fmt_position(self.transport.as_ref());
         let seek = if loaded {
             slider(0.0..=1.0, self.playback_pos, Message::Seek).width(Length::Fill)
@@ -639,9 +714,13 @@ impl Rehear {
         };
         let loop_bar = self.build_loop_bar();
         let timeline = column![
-            row![text(pos_str).width(120), seek]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
+            row![
+                text(pos_str).width(120),
+                seek,
+                text(hover_str).width(80),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
             loop_bar,
         ]
         .spacing(2);
@@ -980,4 +1059,10 @@ fn fmt_loop_time(t: Option<Duration>) -> String {
             format!("{}:{:02}.{:03}", ms / 60000, (ms % 60000) / 1000, ms % 1000)
         }
     }
+}
+
+/// Format a duration as `M:SS.cc` for the waveform hover tooltip.
+fn fmt_duration_ms(d: Duration) -> String {
+    let ms = d.as_millis();
+    format!("{}:{:02}.{:02}", ms / 60000, (ms % 60000) / 1000, (ms % 1000) / 10)
 }
