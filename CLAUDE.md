@@ -56,6 +56,20 @@ cargo fmt --all                   # format
 - `rubberband` -- libubberband-dev / brew install rubberband
 - Optional: `demucs` (Python) for stem separation
 
+## UI & Assets
+
+- Do not use emojis for UI elements. Use Solar Icons via `crates/rehear-app/src/icons.rs` for cross-platform consistency.
+- Icons are vendored from [480design/solar-icon-set](https://github.com/480design/solar-icon-set) (MIT License, Bold style). Only the SVGs actually used are committed.
+- Default icon size: `20x20` px -- `svg(...).width(20).height(20)`.
+
+**Adding a new icon:**
+1. Drop the SVG file into `assets/solar/`.
+2. Add a constant to `crates/rehear-app/src/icons.rs`:
+   ```rust
+   pub const MY_ICON: &[u8] = include_bytes!("../../../assets/solar/my-icon.svg");
+   ```
+3. Use in views: `svg(svg::Handle::from_memory(icons::MY_ICON)).width(20).height(20)`
+
 ## Key Design Decisions
 - Download-first (not streaming) for v1 -- simpler seeking and analysis
 - Rubberband in realtime mode -- responsive to live slider changes
