@@ -8,6 +8,10 @@ pub mod transport;
 pub use engine::Engine;
 pub use music::{semitone_distance, Key, MusicalKey, Scale, ALL_KEYS, ALL_SCALES};
 pub use dsp::analysis::analyze_bpm_from_path;
+pub use dsp::export::{
+    export_track, CountInConfig as ExportCountInConfig, ExportConfig, ExportError,
+    StemMixConfig as ExportStemMixConfig,
+};
 pub use dsp::stems::{
     cached_stems, is_demucs_available, separate as separate_stems, Stem, StemError, StemPaths,
 };

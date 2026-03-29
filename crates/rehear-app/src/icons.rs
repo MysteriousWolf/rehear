@@ -6,3 +6,4 @@
 pub const PLAY: &[u8] = include_bytes!("../../../assets/solar/play.svg");
 pub const PAUSE: &[u8] = include_bytes!("../../../assets/solar/pause.svg");
 pub const STOP: &[u8] = include_bytes!("../../../assets/solar/stop.svg");
+pub const EXPORT: &[u8] = include_bytes!("../../../assets/solar/export.svg");

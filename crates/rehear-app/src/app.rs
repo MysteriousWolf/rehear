@@ -13,11 +13,12 @@ use iced::{Color, Element, Font, Length, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
-    analyze_bpm_from_path, cached_stems, enrich_track, fetch_musicbrainz_art,
+    analyze_bpm_from_path, cached_stems, enrich_track, export_track, fetch_musicbrainz_art,
     fetch_youtube_thumbnail, is_demucs_available, read_local_metadata, semitone_distance,
-    separate_stems, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
-    PlaybackState, Scale, SearchResult, Stem, StemPaths, SpotifyCredentials, SpotifyTrackInfo,
-    TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
+    separate_stems, source::youtube, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
+    ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, Stem,
+    StemPaths, SpotifyCredentials, SpotifyTrackInfo, TrackMetadata, TransportStatus, ALL_KEYS,
+    ALL_SCALES,
 };
 use tracing::{debug, info};
 
@@ -146,6 +147,18 @@ pub struct Rehear {
     stem_muted: [bool; 4],
     /// When Some(i), only stem i is playing (solo mode).
     stem_solo: Option<usize>,
+
+    // WAV export
+    /// True while an export is running.
+    exporting: bool,
+    /// Export progress in [0.0, 1.0]; polled from the shared atomic in StatusTick.
+    export_progress: f32,
+    /// Shared atomic written by the export task.
+    export_progress_atomic: Option<Arc<AtomicU32>>,
+    /// Number of loop repetitions to include when exporting with a loop.
+    export_repetitions: u32,
+    /// Raw text in the export reps input box.
+    export_reps_str: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +251,16 @@ pub enum Message {
     /// Solo one stem (unmute it, mute all others). If already soloed, un-solo.
     StemSolo(usize),
 
+    // WAV export
+    /// Open a save-file dialog and start export.
+    ExportTrack,
+    /// User picked a save path -- begin the actual export.
+    ExportPathSelected(PathBuf),
+    /// Export finished (Ok) or failed (Err).
+    ExportDone(Result<(), String>),
+    /// User typed in the loop-repetitions box.
+    ExportRepsChanged(String),
+
     // Keyboard shortcuts
     /// Toggle between play and pause based on current transport state.
     TogglePlayPause,
@@ -319,6 +342,11 @@ impl Rehear {
             stem_volumes: [1.0; 4],
             stem_muted: [false; 4],
             stem_solo: None,
+            exporting: false,
+            export_progress: 0.0,
+            export_progress_atomic: None,
+            export_repetitions: 10,
+            export_reps_str: "10".to_string(),
         };
         (state, Task::none())
     }
@@ -458,6 +486,13 @@ impl Rehear {
                     if let Some(ref atomic) = self.separation_progress_atomic {
                         self.separation_progress =
                             f32::from_bits(atomic.load(Ordering::Relaxed));
+                    }
+                }
+
+                // Poll export progress from the shared atomic.
+                if self.exporting {
+                    if let Some(ref atomic) = self.export_progress_atomic {
+                        self.export_progress = f32::from_bits(atomic.load(Ordering::Relaxed));
                     }
                 }
 
@@ -996,6 +1031,138 @@ impl Rehear {
                             self.engine.send(EngineCommand::SetStemMuted { idx: i, muted });
                         }
                     }
+                }
+            }
+
+            // -- WAV export ------------------------------------------------
+            Message::ExportTrack => {
+                if self.exporting || self.current_path.is_none() {
+                    return Task::none();
+                }
+                // Build a default filename from metadata.
+                let default_name = {
+                    let artist = self.track_metadata.as_ref()
+                        .and_then(|m| m.artist.as_deref())
+                        .unwrap_or("Unknown");
+                    let title = self.track_metadata.as_ref()
+                        .and_then(|m| m.title.as_deref())
+                        .or(self.track_name.as_deref())
+                        .unwrap_or("track");
+                    let key = self.target_key
+                        .or(self.source_key)
+                        .map(|k| k.to_string())
+                        .unwrap_or_default();
+                    let bpm = self.target_bpm.or(self.detected_bpm)
+                        .map(|b| format!("{:.0}bpm", b))
+                        .unwrap_or_default();
+                    let suffix = match (key.is_empty(), bpm.is_empty()) {
+                        (false, false) => format!(" ({key} {bpm})"),
+                        (false, true) => format!(" ({key})"),
+                        (true, false) => format!(" ({bpm})"),
+                        (true, true) => String::new(),
+                    };
+                    format!("{artist} - {title}{suffix}.wav")
+                };
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_file_name(&default_name)
+                            .add_filter("WAV audio", &["wav"])
+                            .save_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |opt| match opt {
+                        Some(path) => Message::ExportPathSelected(path),
+                        None => Message::FileDialogCancelled,
+                    },
+                );
+            }
+
+            Message::ExportPathSelected(output_path) => {
+                let source_path = match self.current_path.clone() {
+                    Some(p) => p,
+                    None => return Task::none(),
+                };
+
+                let loop_region = if self.loop_enabled {
+                    match (self.loop_in, self.loop_out) {
+                        (Some(a), Some(b)) => {
+                            let (s, e) = if a <= b { (a, b) } else { (b, a) };
+                            Some((s, e))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let count_in = if self.count_in_enabled {
+                    let bpm = self.detected_bpm.unwrap_or(120.0);
+                    Some(ExportCountInConfig {
+                        bars: self.count_in_bars,
+                        bpm,
+                        beats_per_bar: 4,
+                    })
+                } else {
+                    None
+                };
+
+                let stem_mix = if self.stems_active {
+                    self.stems_paths.as_ref().map(|paths| ExportStemMixConfig {
+                        paths: paths.clone(),
+                        volumes: self.stem_volumes,
+                        muted: self.stem_muted,
+                    })
+                } else {
+                    None
+                };
+
+                let config = ExportConfig {
+                    pitch_shift: self.semitone_shift as i8,
+                    tempo_ratio: self.tempo_ratio,
+                    loop_region,
+                    loop_repetitions: self.export_repetitions,
+                    loop_delay_ms: self.loop_delay_ms,
+                    count_in,
+                    stem_mix,
+                };
+
+                let progress_atomic = Arc::new(AtomicU32::new(0));
+                self.export_progress_atomic = Some(Arc::clone(&progress_atomic));
+                self.exporting = true;
+                self.export_progress = 0.0;
+
+                info!(?output_path, "starting export");
+                return Task::perform(
+                    async move {
+                        export_track(source_path, config, output_path, progress_atomic)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ExportDone,
+                );
+            }
+
+            Message::ExportDone(result) => {
+                self.exporting = false;
+                self.export_progress_atomic = None;
+                match result {
+                    Ok(()) => {
+                        self.export_progress = 1.0;
+                        info!("export finished");
+                    }
+                    Err(e) => {
+                        self.export_progress = 0.0;
+                        info!(err = %e, "export failed");
+                    }
+                }
+            }
+
+            Message::ExportRepsChanged(s) => {
+                self.export_reps_str = s.clone();
+                if let Ok(n) = s.trim().parse::<u32>() {
+                    self.export_repetitions = n.max(1);
                 }
             }
 
@@ -1572,6 +1739,13 @@ impl Rehear {
         // -- Stems panel (only shown when demucs is available or stems exist) -
         let stems_panel: Option<Element<'_, Message>> = self.build_stems_panel();
 
+        // -- Export panel (only shown when a track is loaded) ----------------
+        let export_panel: Option<Element<'_, Message>> = if loaded {
+            Some(self.build_export_panel())
+        } else {
+            None
+        };
+
         let mut main_col = column![
             top_bar,
             search_bar,
@@ -1583,6 +1757,9 @@ impl Rehear {
         ]
         .spacing(12);
         if let Some(panel) = stems_panel {
+            main_col = main_col.push(panel);
+        }
+        if let Some(panel) = export_panel {
             main_col = main_col.push(panel);
         }
 
@@ -1714,6 +1891,52 @@ impl Rehear {
             .width(Length::Fill)
             .into(),
         )
+    }
+
+    fn build_export_panel(&self) -> Element<'_, Message> {
+        let action: Element<'_, Message> = if self.exporting {
+            let pct = (self.export_progress * 100.0) as u8;
+            text(format!("Exporting... {pct}%"))
+                .size(11)
+                .style(theme::text_dim)
+                .into()
+        } else {
+            button(svg(svg::Handle::from_memory(icons::EXPORT)).width(20).height(20))
+                .style(theme::btn)
+                .padding([2, 6])
+                .on_press(Message::ExportTrack)
+                .into()
+        };
+
+        let has_loop = self.loop_enabled && self.loop_in.is_some() && self.loop_out.is_some();
+        let reps_row: Element<'_, Message> = if has_loop {
+            row![
+                text("Reps").size(12).style(theme::text_dim).width(36),
+                text_input("10", &self.export_reps_str)
+                    .on_input(Message::ExportRepsChanged)
+                    .width(48)
+                    .size(12),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+        } else {
+            row![].into()
+        };
+
+        let header = row![
+            text("EXPORT").size(10).style(theme::text_dim).width(Length::Fill),
+            reps_row,
+            action,
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+
+        container(header)
+            .style(theme::card)
+            .padding(12)
+            .width(Length::Fill)
+            .into()
     }
 
     fn build_results_panel(&self) -> Element<'_, Message> {
