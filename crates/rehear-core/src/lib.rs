@@ -13,3 +13,6 @@ pub use source::metadata::{
 };
 pub use source::youtube::{SearchResult, YtDlpError};
 pub use transport::{EngineCommand, LoadedPayload, LoopRegion, PlaybackState, TransportStatus};
+
+#[cfg(feature = "spotify")]
+pub use source::spotify::{enrich_track, SpotifyCredentials, SpotifyError, SpotifyTrackInfo};

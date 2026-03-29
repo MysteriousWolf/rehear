@@ -12,7 +12,9 @@ name = "rehear"
 path = "src/main.rs"
 
 [dependencies]
-rehear-core = { path = "../rehear-core" }
+rehear-core = { path = "../rehear-core", features = ["spotify"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 iced = { version = "0.14", features = ["canvas", "tokio", "image", "svg"] }
 anyhow = "1"
 tracing = "0.1"

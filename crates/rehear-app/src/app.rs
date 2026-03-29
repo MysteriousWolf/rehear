@@ -12,9 +12,10 @@ use iced::{Color, Element, Font, Length, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
-    analyze_bpm_from_path, fetch_musicbrainz_art, fetch_youtube_thumbnail, read_local_metadata,
-    semitone_distance, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
-    PlaybackState, Scale, SearchResult, TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
+    analyze_bpm_from_path, enrich_track, fetch_musicbrainz_art, fetch_youtube_thumbnail,
+    read_local_metadata, semitone_distance, source::youtube, Engine, EngineCommand, Key,
+    LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, SpotifyCredentials,
+    SpotifyTrackInfo, TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
 };
 use tracing::{debug, info};
 
@@ -113,6 +114,16 @@ pub struct Rehear {
     cover_art_loading: bool,
     /// YouTube video ID of the currently loaded track, if any.
     youtube_video_id: Option<String>,
+
+    // Spotify enrichment
+    /// Cached credentials (loaded once at startup; None = Spotify disabled).
+    spotify_creds: Option<SpotifyCredentials>,
+    /// True while an enrichment request is in flight.
+    spotify_loading: bool,
+    /// True when source_key was populated by Spotify data.
+    source_key_from_spotify: bool,
+    /// True when detected_bpm was populated by Spotify data.
+    bpm_from_spotify: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +196,12 @@ pub enum Message {
     MetadataLoaded(TrackMetadata),
     CoverArtFetched(Vec<u8>),
 
+    // Spotify enrichment
+    /// Trigger a manual Spotify metadata lookup for the current track.
+    SpotifySearch,
+    /// Result of a Spotify enrichment fetch (None = not found or error).
+    SpotifyEnriched(Option<SpotifyTrackInfo>),
+
     // Keyboard shortcuts
     /// Toggle between play and pause based on current transport state.
     TogglePlayPause,
@@ -212,6 +229,7 @@ impl Rehear {
             .map(|p| p.cache_dir().to_path_buf())
             .unwrap_or_else(|| std::env::temp_dir().join("rehear"));
 
+        let spotify_creds = crate::config::load_spotify_credentials();
         let engine = Engine::new();
         let state = Self {
             engine,
@@ -251,6 +269,10 @@ impl Rehear {
             show_help: false,
             cover_art_loading: false,
             youtube_video_id: None,
+            spotify_creds,
+            spotify_loading: false,
+            source_key_from_spotify: false,
+            bpm_from_spotify: false,
         };
         (state, Task::none())
     }
@@ -311,6 +333,10 @@ impl Rehear {
                 self.cover_art = None;
                 self.cover_art_loading = false;
                 self.youtube_video_id = None;
+                self.source_key = None;
+                self.spotify_loading = false;
+                self.source_key_from_spotify = false;
+                self.bpm_from_spotify = false;
                 info!(name = ?self.track_name, "file selected");
                 self.engine.send(EngineCommand::LoadFile(path.clone()));
                 // Kick off metadata read in a blocking thread.
@@ -484,6 +510,10 @@ impl Rehear {
                 self.cover_art = None;
                 self.cover_art_loading = video_id.is_some();
                 self.youtube_video_id = video_id.clone();
+                self.source_key = None;
+                self.spotify_loading = false;
+                self.source_key_from_spotify = false;
+                self.bpm_from_spotify = false;
                 self.engine.send(EngineCommand::LoadFile(path.clone()));
                 // For YouTube tracks, read embedded tags (title from yt-dlp metadata)
                 // and also kick off thumbnail fetch.
@@ -677,23 +707,112 @@ impl Rehear {
                         Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
                     self.cover_art_loading = false;
                 }
+
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+
                 // If we have artist + title but still no art, try MusicBrainz.
                 if self.cover_art.is_none() && meta.artist.is_some() && meta.title.is_some() {
                     let artist = meta.artist.clone().unwrap();
                     let title = meta.title.clone().unwrap();
                     self.cover_art_loading = true;
-                    let task = Task::perform(
+                    tasks.push(Task::perform(
                         async move {
                             fetch_musicbrainz_art(&artist, &title)
                                 .await
                                 .unwrap_or_default()
                         },
                         Message::CoverArtFetched,
-                    );
-                    self.track_metadata = Some(meta);
-                    return task;
+                    ));
                 }
+
+                // Auto-trigger Spotify enrichment when credentials are available.
+                if let Some(creds) = self.spotify_creds.clone() {
+                    let title = meta
+                        .title
+                        .clone()
+                        .or_else(|| self.track_name.clone());
+                    if let Some(title) = title {
+                        let artist = meta.artist.clone();
+                        self.spotify_loading = true;
+                        tasks.push(Task::perform(
+                            async move {
+                                match enrich_track(&creds, artist.as_deref(), &title).await {
+                                    Ok(info) => info,
+                                    Err(e) => {
+                                        tracing::warn!(err = %e, "spotify enrichment failed");
+                                        None
+                                    }
+                                }
+                            },
+                            Message::SpotifyEnriched,
+                        ));
+                    }
+                }
+
                 self.track_metadata = Some(meta);
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
+
+            Message::SpotifySearch => {
+                if let Some(creds) = self.spotify_creds.clone() {
+                    let title = self
+                        .track_metadata
+                        .as_ref()
+                        .and_then(|m| m.title.clone())
+                        .or_else(|| self.track_name.clone());
+                    if let Some(title) = title {
+                        let artist = self
+                            .track_metadata
+                            .as_ref()
+                            .and_then(|m| m.artist.clone());
+                        self.spotify_loading = true;
+                        return Task::perform(
+                            async move {
+                                match enrich_track(&creds, artist.as_deref(), &title).await {
+                                    Ok(info) => info,
+                                    Err(e) => {
+                                        tracing::warn!(err = %e, "spotify: manual search failed");
+                                        None
+                                    }
+                                }
+                            },
+                            Message::SpotifyEnriched,
+                        );
+                    }
+                }
+            }
+
+            Message::SpotifyEnriched(info) => {
+                self.spotify_loading = false;
+                if let Some(ref track) = info {
+                    debug!(
+                        id = %track.track_id,
+                        bpm = ?track.bpm,
+                        key = ?track.key,
+                        "spotify enrichment received"
+                    );
+                    // Populate source key only if the user has not set it manually.
+                    if self.source_key.is_none() {
+                        if let Some(key) = track.key {
+                            self.source_key = Some(key);
+                            self.source_key_from_spotify = true;
+                            self.apply_key_shift();
+                        }
+                    }
+                    // Populate detected BPM only if local analysis has not yet finished.
+                    if self.detected_bpm.is_none() {
+                        if let Some(bpm) = track.bpm {
+                            self.detected_bpm = Some(bpm);
+                            self.bpm_from_spotify = true;
+                            self.apply_bpm_ratio();
+                            self.sync_count_in();
+                        }
+                    }
+                } else {
+                    debug!("spotify: no match found");
+                }
             }
 
             Message::CoverArtFetched(bytes) => {
@@ -1035,25 +1154,57 @@ impl Rehear {
         } else {
             format!("{:+} st", self.semitone_shift)
         };
+        // Spotify button: show only when credentials are configured and a track is loaded.
+        let spotify_btn: Option<Element<'_, Message>> = if self.spotify_creds.is_some()
+            && self.current_path.is_some()
+        {
+            let label = if self.spotify_loading { "..." } else { "Spotify" };
+            let btn = button(text(label).size(11))
+                .style(theme::btn)
+                .padding([2, 6]);
+            let btn = if self.spotify_loading {
+                btn
+            } else {
+                btn.on_press(Message::SpotifySearch)
+            };
+            Some(btn.into())
+        } else {
+            None
+        };
+        let source_hint: Option<Element<'_, Message>> = if self.source_key_from_spotify {
+            Some(text("via Spotify").size(10).style(theme::text_dim).into())
+        } else {
+            None
+        };
+        let mut pitch_header = row![
+            text("PITCH").size(10).style(theme::text_dim).width(Length::Fill),
+        ];
+        if let Some(btn) = spotify_btn {
+            pitch_header = pitch_header.push(btn);
+        }
+        let mut source_row = row![
+            text("Source").size(12).style(theme::text_dim).width(48),
+            pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
+                .style(theme::pick_list_dark)
+                .menu_style(theme::pick_list_menu)
+                .width(58),
+            pick_list(
+                ALL_SCALES,
+                self.source_key.map(|k| k.scale),
+                Message::SetSourceScale,
+            )
+            .style(theme::pick_list_dark)
+            .menu_style(theme::pick_list_menu)
+            .width(68),
+        ]
+        .spacing(4);
+        if let Some(hint) = source_hint {
+            source_row = source_row.push(hint);
+        }
         let pitch_panel = container(
             column![
-                text("PITCH").size(10).style(theme::text_dim),
-                row![
-                    text("Source").size(12).style(theme::text_dim).width(48),
-                    pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
-                        .style(theme::pick_list_dark)
-                        .menu_style(theme::pick_list_menu)
-                        .width(58),
-                    pick_list(
-                        ALL_SCALES,
-                        self.source_key.map(|k| k.scale),
-                        Message::SetSourceScale,
-                    )
-                    .style(theme::pick_list_dark)
-                    .menu_style(theme::pick_list_menu)
-                    .width(68),
-                ]
-                .spacing(4),
+                pitch_header,
+                source_row,
                 row![
                     text("Target").size(12).style(theme::text_dim).width(48),
                     pick_list(ALL_KEYS, self.target_key.map(|k| k.root), Message::SetTargetRoot)
@@ -1093,6 +1244,7 @@ impl Rehear {
         // -- Tempo panel -----------------------------------------------------
         let detected_label = match (self.detecting_bpm, self.detected_bpm) {
             (true, _) => "Detecting...".into(),
+            (false, Some(bpm)) if self.bpm_from_spotify => format!("{bpm:.1} BPM (Spotify)"),
             (false, Some(bpm)) => format!("{bpm:.1} BPM"),
             (false, None) => "-- BPM".into(),
         };
