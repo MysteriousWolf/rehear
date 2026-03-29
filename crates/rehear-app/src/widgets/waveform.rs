@@ -103,6 +103,7 @@ pub struct WaveformState {
     /// Invalidated whenever peaks, loop region, or canvas size changes.
     waveform_cache: RefCell<Cache>,
     /// Values used when the cache was last rendered -- for invalidation.
+    last_peaks_ptr: usize,
     last_loop_in: Option<Duration>,
     last_loop_out: Option<Duration>,
     last_size: Option<Size>,
@@ -115,6 +116,7 @@ impl Default for WaveformState {
             hover_norm: None,
             last_hover_norm: None,
             waveform_cache: RefCell::new(Cache::default()),
+            last_peaks_ptr: 0,
             last_loop_in: None,
             last_loop_out: None,
             last_size: None,
@@ -139,9 +141,11 @@ impl<Message: Clone + 'static> Program<Message> for WaveformProgram<Message> {
     ) -> Vec<Geometry> {
         let size = bounds.size();
 
-        // Invalidate the waveform cache when the loop region or canvas size changes.
+        // Invalidate the waveform cache when peaks, loop region, or canvas size changes.
         {
-            let changed = state.last_loop_in != self.loop_in
+            let peaks_ptr = self.peaks.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize);
+            let changed = peaks_ptr != state.last_peaks_ptr
+                || state.last_loop_in != self.loop_in
                 || state.last_loop_out != self.loop_out
                 || state.last_size != Some(size);
             if changed {
@@ -150,6 +154,7 @@ impl<Message: Clone + 'static> Program<Message> for WaveformProgram<Message> {
                 // SAFETY: We only write these from within this single-threaded draw call.
                 unsafe {
                     let s = state as *const WaveformState as *mut WaveformState;
+                    (*s).last_peaks_ptr = peaks_ptr;
                     (*s).last_loop_in = self.loop_in;
                     (*s).last_loop_out = self.loop_out;
                     (*s).last_size = Some(size);
