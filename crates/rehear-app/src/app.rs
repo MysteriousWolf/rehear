@@ -8,9 +8,9 @@ use iced::widget::{
 };
 use iced::{Background, Color, Element, Length, Subscription, Task};
 use rehear_core::{
-    analyze_bpm_from_path, semitone_distance, source::youtube, Engine, EngineCommand, Key,
-    LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, TransportStatus, ALL_KEYS,
-    ALL_SCALES,
+    analyze_bpm_from_path, fetch_musicbrainz_art, fetch_youtube_thumbnail, read_local_metadata,
+    semitone_distance, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
+    PlaybackState, Scale, SearchResult, TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
 };
 use tracing::{debug, info};
 
@@ -98,6 +98,14 @@ pub struct Rehear {
     peaks: Option<Arc<Vec<(f32, f32)>>>,
     /// Time under the hover cursor; displayed below the waveform.
     waveform_hover: Option<Duration>,
+
+    // Metadata / album art
+    track_metadata: Option<TrackMetadata>,
+    /// Decoded cover art ready for display; None until loaded.
+    cover_art: Option<iced::widget::image::Handle>,
+    cover_art_loading: bool,
+    /// YouTube video ID of the currently loaded track, if any.
+    youtube_video_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +173,10 @@ pub enum Message {
     WaveformSetLoopOut(f64),
     /// Hover time (None = cursor left).
     WaveformHover(Option<Duration>),
+
+    // Metadata
+    MetadataLoaded(TrackMetadata),
+    CoverArtFetched(Vec<u8>),
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +223,10 @@ impl Rehear {
             transport: None,
             peaks: None,
             waveform_hover: None,
+            track_metadata: None,
+            cover_art: None,
+            cover_art_loading: false,
+            youtube_video_id: None,
         };
         (state, Task::none())
     }
@@ -255,8 +271,21 @@ impl Rehear {
                 self.detecting_bpm = false;
                 self.peaks = None;
                 self.waveform_hover = None;
+                self.track_metadata = None;
+                self.cover_art = None;
+                self.cover_art_loading = false;
+                self.youtube_video_id = None;
                 info!(name = ?self.track_name, "file selected");
-                self.engine.send(EngineCommand::LoadFile(path));
+                self.engine.send(EngineCommand::LoadFile(path.clone()));
+                // Kick off metadata read in a blocking thread.
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || read_local_metadata(&path))
+                            .await
+                            .unwrap_or_default()
+                    },
+                    Message::MetadataLoaded,
+                );
             }
 
             Message::FileDialogCancelled => {
@@ -400,6 +429,8 @@ impl Rehear {
             }
             Message::DownloadComplete(path) => {
                 info!(path = %path.display(), "download complete, loading file");
+                // Stash video ID before clearing downloading state.
+                let video_id = self.downloading.clone();
                 self.downloading = None;
                 self.track_name = path
                     .file_name()
@@ -413,7 +444,30 @@ impl Rehear {
                 self.detecting_bpm = false;
                 self.peaks = None;
                 self.waveform_hover = None;
-                self.engine.send(EngineCommand::LoadFile(path));
+                self.track_metadata = None;
+                self.cover_art = None;
+                self.cover_art_loading = video_id.is_some();
+                self.youtube_video_id = video_id.clone();
+                self.engine.send(EngineCommand::LoadFile(path.clone()));
+                // For YouTube tracks, read embedded tags (title from yt-dlp metadata)
+                // and also kick off thumbnail fetch.
+                let meta_path = path.clone();
+                let meta_task = Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || read_local_metadata(&meta_path))
+                            .await
+                            .unwrap_or_default()
+                    },
+                    Message::MetadataLoaded,
+                );
+                if let Some(vid) = video_id {
+                    let thumb_task = Task::perform(
+                        async move { fetch_youtube_thumbnail(&vid).await.unwrap_or_default() },
+                        Message::CoverArtFetched,
+                    );
+                    return Task::batch([meta_task, thumb_task]);
+                }
+                return meta_task;
             }
             Message::DownloadFailed(err) => {
                 self.download_error = Some(err.clone());
@@ -571,6 +625,48 @@ impl Rehear {
             Message::WaveformHover(t) => {
                 self.waveform_hover = t;
             }
+
+            // -- Metadata ---------------------------------------------------
+            Message::MetadataLoaded(meta) => {
+                debug!(
+                    title = ?meta.title,
+                    artist = ?meta.artist,
+                    has_art = meta.cover_art.is_some(),
+                    "metadata loaded"
+                );
+                // If embedded art arrived with the metadata, use it immediately
+                // (highest priority: embedded > YouTube thumbnail > MusicBrainz).
+                if let Some(ref bytes) = meta.cover_art {
+                    self.cover_art =
+                        Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
+                    self.cover_art_loading = false;
+                }
+                // If we have artist + title but still no art, try MusicBrainz.
+                if self.cover_art.is_none() && meta.artist.is_some() && meta.title.is_some() {
+                    let artist = meta.artist.clone().unwrap();
+                    let title = meta.title.clone().unwrap();
+                    self.cover_art_loading = true;
+                    let task = Task::perform(
+                        async move {
+                            fetch_musicbrainz_art(&artist, &title)
+                                .await
+                                .unwrap_or_default()
+                        },
+                        Message::CoverArtFetched,
+                    );
+                    self.track_metadata = Some(meta);
+                    return task;
+                }
+                self.track_metadata = Some(meta);
+            }
+
+            Message::CoverArtFetched(bytes) => {
+                self.cover_art_loading = false;
+                if !bytes.is_empty() {
+                    self.cover_art =
+                        Some(iced::widget::image::Handle::from_bytes(bytes));
+                }
+            }
         }
 
         Task::none()
@@ -641,14 +737,72 @@ impl Rehear {
         } else {
             button("Load File").on_press(Message::LoadFile)
         };
-        let track_label = match (&self.track_name, self.loading) {
-            (_, true) => "Loading...",
-            (Some(n), false) => n.as_str(),
-            (None, false) => "No file loaded",
+
+        // Album art thumbnail (80x80) or placeholder.
+        let art_element: Element<'_, Message> = if let Some(ref handle) = self.cover_art {
+            iced::widget::image(handle.clone())
+                .width(80)
+                .height(80)
+                .into()
+        } else {
+            container(
+                text(if self.cover_art_loading { "..." } else { "" })
+                    .size(10),
+            )
+            .width(80)
+            .height(80)
+            .style(|_theme: &iced::Theme| iced::widget::container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.12, 0.12, 0.14))),
+                border: iced::Border {
+                    color: Color::from_rgb(0.2, 0.2, 0.25),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
         };
-        let top_bar = row![load_btn, text(track_label)]
-            .spacing(12)
-            .align_y(iced::alignment::Vertical::Center);
+
+        // Title / artist / album text block.
+        let title_str = self
+            .track_metadata
+            .as_ref()
+            .and_then(|m| m.title.as_deref())
+            .or_else(|| match (&self.track_name, self.loading) {
+                (_, true) => Some("Loading..."),
+                (Some(n), false) => Some(n.as_str()),
+                (None, false) => None,
+            })
+            .unwrap_or("No file loaded");
+
+        let artist_str = self
+            .track_metadata
+            .as_ref()
+            .and_then(|m| m.artist.as_deref())
+            .unwrap_or("");
+
+        let album_str = self
+            .track_metadata
+            .as_ref()
+            .and_then(|m| m.album.as_deref())
+            .unwrap_or("");
+
+        let meta_col: Element<'_, Message> = column![
+            text(title_str).size(15),
+            text(artist_str).size(12),
+            text(album_str).size(12),
+        ]
+        .spacing(2)
+        .width(Length::Fill)
+        .into();
+
+        let top_bar = row![
+            art_element,
+            meta_col,
+            load_btn,
+        ]
+        .spacing(12)
+        .align_y(iced::alignment::Vertical::Center);
 
         // -- Search bar ------------------------------------------------------
         let source_picker = pick_list(

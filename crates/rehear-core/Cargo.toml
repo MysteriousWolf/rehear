@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Audio engine for rehear."
 
 [features]
-spotify = ["reqwest"]
+spotify = []
 
 [dependencies]
 symphonia = { version = "0.5", features = ["all"] }
@@ -17,9 +17,10 @@ crossbeam-channel = "0.5"
 thiserror = "2"
 tracing = "0.1"
 tokio = { version = "1", features = ["fs", "process", "rt-multi-thread"] }
-reqwest = { version = "0.12", features = ["json"], optional = true }
+reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+lofty = "0.22"
 
 [build-dependencies]
 pkg-config = "0.3"
