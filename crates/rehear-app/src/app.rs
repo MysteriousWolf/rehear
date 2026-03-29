@@ -1,4 +1,3 @@
-use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,27 +24,6 @@ use tracing::{debug, info};
 use crate::widgets::waveform;
 
 // ---------------------------------------------------------------------------
-// Source selector
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SearchSource {
-    File,
-    YouTube,
-}
-
-impl fmt::Display for SearchSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SearchSource::File => f.write_str("File"),
-            SearchSource::YouTube => f.write_str("YouTube"),
-        }
-    }
-}
-
-const ALL_SOURCES: &[SearchSource] = &[SearchSource::File, SearchSource::YouTube];
-
-// ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
 
@@ -57,8 +35,7 @@ pub struct Rehear {
     loading: bool,
     last_seek: Option<Instant>,
 
-    // Search / source
-    search_source: SearchSource,
+    // Search
     search_query: String,
     search_results: Vec<SearchResult>,
     searching: bool,
@@ -183,7 +160,6 @@ pub enum Message {
     Seek(f64),
 
     // Search
-    SetSearchSource(SearchSource),
     SearchQueryChanged(String),
     SearchSubmit,
     SearchResultsReceived(Vec<SearchResult>),
@@ -276,6 +252,9 @@ pub enum Message {
     ToggleHelpOverlay,
     /// Escape key: close help overlay if open, otherwise stop playback.
     KeyboardEscape,
+    /// No-op: used to satisfy type system when a widget callback must exist
+    /// but should do nothing (e.g., disabled sliders when no track is loaded).
+    Noop,
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +276,6 @@ impl Rehear {
             current_path: None,
             loading: false,
             last_seek: None,
-            search_source: SearchSource::YouTube,
             search_query: String::new(),
             search_results: Vec::new(),
             searching: false,
@@ -527,36 +505,31 @@ impl Rehear {
                 }
             }
 
-            // -- Search / source selector -----------------------------------
-            Message::SetSearchSource(src) => {
-                self.search_source = src;
-                self.search_results.clear();
-                self.search_error = None;
-            }
+            // -- Search -----------------------------------------------------
             Message::SearchQueryChanged(q) => {
                 self.search_query = q;
             }
             Message::SearchSubmit => {
-                match self.search_source {
-                    SearchSource::File => return self.update(Message::LoadFile),
-                    SearchSource::YouTube => {
-                        if self.search_query.trim().is_empty() || self.searching {
-                            return Task::none();
-                        }
-                        self.searching = true;
-                        self.search_results.clear();
-                        self.search_error = None;
-                        let query = self.search_query.clone();
-                        info!(%query, "submitting YouTube search");
-                        return Task::perform(
-                            async move { youtube::search(&query).await },
-                            |result| match result {
-                                Ok(results) => Message::SearchResultsReceived(results),
-                                Err(e) => Message::SearchFailed(e.to_string()),
-                            },
-                        );
-                    }
+                let query = self.search_query.trim().to_string();
+                if query.is_empty() || self.searching {
+                    return Task::none();
                 }
+                self.search_results.clear();
+                self.search_error = None;
+                if looks_like_local_file(&query) {
+                    let path = expand_path(&query);
+                    return self.update(Message::FileSelected(path));
+                }
+                // YouTube search
+                self.searching = true;
+                info!(%query, "submitting YouTube search");
+                return Task::perform(
+                    async move { youtube::search(&query).await },
+                    |result| match result {
+                        Ok(results) => Message::SearchResultsReceived(results),
+                        Err(e) => Message::SearchFailed(e.to_string()),
+                    },
+                );
             }
             Message::SearchResultsReceived(results) => {
                 info!(count = results.len(), "search results received");
@@ -1227,6 +1200,8 @@ impl Rehear {
                     self.playback_pos = 0.0;
                 }
             }
+
+            Message::Noop => {}
         }
 
         Task::none()
@@ -1291,13 +1266,7 @@ impl Rehear {
     pub fn view(&self) -> Element<'_, Message> {
         let loaded = self.transport.is_some();
 
-        // -- Top bar: album art + track metadata + load button ---------------
-        let load_btn = if self.loading {
-            button("Loading...").style(theme::btn)
-        } else {
-            button("Load File").style(theme::btn).on_press(Message::LoadFile)
-        };
-
+        // -- Top bar: album art + track metadata -----------------------------
         let art_element: Element<'_, Message> = if let Some(ref handle) = self.cover_art {
             iced::widget::image(handle.clone())
                 .width(72)
@@ -1347,45 +1316,32 @@ impl Rehear {
         .width(Length::Fill)
         .into();
 
-        let top_bar = row![art_element, meta_col, load_btn]
+        let top_bar = row![art_element, meta_col]
             .spacing(12)
             .align_y(iced::alignment::Vertical::Center);
 
         // -- Search bar ------------------------------------------------------
-        let source_picker = pick_list(
-            ALL_SOURCES,
-            Some(self.search_source.clone()),
-            Message::SetSearchSource,
-        )
-        .width(100)
-        .style(theme::pick_list_dark)
-        .menu_style(theme::pick_list_menu);
-
-        let search_placeholder = match self.search_source {
-            SearchSource::YouTube => "Search YouTube...",
-            SearchSource::File => "Browse for a local file",
-        };
-        let search_input = text_input(search_placeholder, &self.search_query)
+        // Accepts YouTube search queries and local file paths (auto-detected).
+        // The folder icon opens a native file dialog; Cmd+O does the same.
+        let search_input = text_input("Search YouTube or enter a file path...", &self.search_query)
             .id(iced::widget::Id::new("search_bar"))
             .on_input(Message::SearchQueryChanged)
             .on_submit(Message::SearchSubmit)
             .style(theme::text_input_dark)
             .width(Length::Fill);
 
-        let search_btn_label = if self.searching {
-            "Searching..."
-        } else {
-            match self.search_source {
-                SearchSource::YouTube => "Search",
-                SearchSource::File => "Browse",
-            }
-        };
+        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(18).height(18);
+        let file_pick_btn = button(folder_icon)
+            .style(theme::btn)
+            .padding([3, 6])
+            .on_press(Message::LoadFile);
+
         let search_btn = if self.searching {
-            button(search_btn_label).style(theme::btn)
+            button("Searching...").style(theme::btn)
         } else {
-            button(search_btn_label).style(theme::btn).on_press(Message::SearchSubmit)
+            button("Search").style(theme::btn).on_press(Message::SearchSubmit)
         };
-        let search_bar = row![source_picker, search_input, search_btn].spacing(8);
+        let search_bar = row![search_input, file_pick_btn, search_btn].spacing(8);
 
         // -- Search results / status ----------------------------------------
         let results_panel = self.build_results_panel();
@@ -1567,7 +1523,9 @@ impl Rehear {
                 text(auto_shift_label).size(12).style(theme::text_dim),
                 row![
                     text("Fine").size(12).style(theme::text_dim).width(36),
-                    slider(-12..=12, self.semitone_shift, Message::SetSemitoneShift)
+                    slider(-12..=12, self.semitone_shift, {
+                        if loaded { Message::SetSemitoneShift } else { |_| Message::Noop }
+                    })
                         .style(theme::slider_accent)
                         .width(Length::Fill),
                     text(shift_label)
@@ -1614,16 +1572,21 @@ impl Rehear {
                         .font(Font::MONOSPACE)
                         .size(13)
                         .width(Length::Shrink),
-                    button("Tap").style(theme::btn).on_press(Message::TapTempo),
+                    {
+                        let b = button("Tap").style(theme::btn);
+                        if loaded { b.on_press(Message::TapTempo) } else { b }
+                    },
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
                 row![
                     text("Target").size(12).style(theme::text_dim).width(48),
-                    text_input("--", &self.target_bpm_str)
-                        .on_input(Message::TargetBpmChanged)
-                        .style(theme::text_input_dark)
-                        .width(60),
+                    {
+                        let inp = text_input("--", &self.target_bpm_str)
+                            .style(theme::text_input_dark)
+                            .width(60);
+                        if loaded { inp.on_input(Message::TargetBpmChanged) } else { inp }
+                    },
                     text("BPM").size(12).style(theme::text_dim),
                     text(derived_ratio_label)
                         .font(Font::MONOSPACE)
@@ -1634,7 +1597,9 @@ impl Rehear {
                 .align_y(iced::alignment::Vertical::Center),
                 currently_row,
                 row![
-                    slider(0.25..=2.0, self.tempo_ratio, Message::SetTempoRatio)
+                    slider(0.25..=2.0, self.tempo_ratio, {
+                        if loaded { Message::SetTempoRatio } else { |_| Message::Noop }
+                    })
                         .step(0.01)
                         .style(theme::slider_accent)
                         .width(Length::Fill),
@@ -1660,14 +1625,22 @@ impl Rehear {
             column![
                 text("LOOP").size(10).style(theme::text_dim),
                 row![
-                    button(if self.loop_enabled { "ON" } else { "OFF" })
-                        .style(loop_toggle_style)
-                        .on_press(Message::ToggleLoop),
-                    button("Clear").style(theme::btn).on_press(Message::ClearLoop),
+                    {
+                        let b = button(if self.loop_enabled { "ON" } else { "OFF" })
+                            .style(loop_toggle_style);
+                        if loaded { b.on_press(Message::ToggleLoop) } else { b }
+                    },
+                    {
+                        let b = button("Clear").style(theme::btn);
+                        if loaded { b.on_press(Message::ClearLoop) } else { b }
+                    },
                 ]
                 .spacing(4),
                 row![
-                    button("In").style(theme::btn).on_press(Message::SetLoopIn),
+                    {
+                        let b = button("In").style(theme::btn);
+                        if loaded { b.on_press(Message::SetLoopIn) } else { b }
+                    },
                     text(loop_in_str)
                         .font(Font::MONOSPACE)
                         .size(12)
@@ -1677,7 +1650,10 @@ impl Rehear {
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
                 row![
-                    button("Out").style(theme::btn).on_press(Message::SetLoopOut),
+                    {
+                        let b = button("Out").style(theme::btn);
+                        if loaded { b.on_press(Message::SetLoopOut) } else { b }
+                    },
                     text(loop_out_str)
                         .font(Font::MONOSPACE)
                         .size(12)
@@ -1688,7 +1664,9 @@ impl Rehear {
                 .align_y(iced::alignment::Vertical::Center),
                 row![
                     text("Delay").size(12).style(theme::text_dim).width(40),
-                    slider(0u32..=5000u32, self.loop_delay_ms, Message::SetLoopDelay)
+                    slider(0u32..=5000u32, self.loop_delay_ms, {
+                        if loaded { Message::SetLoopDelay } else { |_| Message::Noop }
+                    })
                         .step(100u32)
                         .style(theme::slider_accent)
                         .width(Length::Fill),
@@ -1712,12 +1690,16 @@ impl Rehear {
         let count_panel = container(
             column![
                 text("COUNT-IN").size(10).style(theme::text_dim),
-                button(if self.count_in_enabled { "ON" } else { "OFF" })
-                    .style(count_toggle_style)
-                    .on_press(Message::ToggleCountIn),
+                {
+                    let b = button(if self.count_in_enabled { "ON" } else { "OFF" })
+                        .style(count_toggle_style);
+                    if loaded { b.on_press(Message::ToggleCountIn) } else { b }
+                },
                 row![
                     text("Bars").size(12).style(theme::text_dim).width(36),
-                    slider(1u8..=8u8, self.count_in_bars, Message::SetCountInBars)
+                    slider(1u8..=8u8, self.count_in_bars, {
+                        if loaded { Message::SetCountInBars } else { |_| Message::Noop }
+                    })
                         .style(theme::slider_accent)
                         .width(Length::Fill),
                     text(format!("{}", self.count_in_bars))
@@ -2195,4 +2177,27 @@ fn handle_key(key: KbKey, modifiers: Modifiers) -> Option<Message> {
 
         _ => None,
     }
+}
+
+/// Returns true if the trimmed string looks like a local file path.
+/// Matches absolute paths (/..., ~/...) and strings ending with known audio extensions.
+fn looks_like_local_file(s: &str) -> bool {
+    let s = s.trim();
+    if s.starts_with('/') || s.starts_with('~') {
+        return true;
+    }
+    const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"];
+    let lower = s.to_lowercase();
+    AUDIO_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
+/// Resolve a path string, expanding a leading `~` to the home directory.
+fn expand_path(s: &str) -> PathBuf {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(s)
 }
