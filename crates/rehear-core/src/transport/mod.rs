@@ -37,6 +37,8 @@ pub struct TransportStatus {
     pub duration: Duration,
     /// Present only on the first status message after a track loads.
     pub loaded: Option<LoadedPayload>,
+    /// True while the engine is mixing through stems (not the original audio).
+    pub stems_active: bool,
 }
 
 /// Commands sent from the UI to the audio engine.
@@ -58,4 +60,20 @@ pub enum EngineCommand {
     SetLoopDelay(Duration),
     /// Count-in click configuration.
     SetCountIn { bars: u8, on_loop: bool, bpm: f64, beats_per_bar: u8 },
+
+    // -- Stem mixing --------------------------------------------------------
+    /// Decode four stem wav files and switch to stem mixing mode.
+    /// Stems play from the current position with the current pitch/tempo.
+    LoadStems {
+        vocals: PathBuf,
+        drums: PathBuf,
+        bass: PathBuf,
+        other: PathBuf,
+    },
+    /// Per-stem volume (0.0 - 1.0). `idx`: 0=Vocals 1=Drums 2=Bass 3=Other.
+    SetStemVolume { idx: usize, vol: f32 },
+    /// Mute or unmute a stem.
+    SetStemMuted { idx: usize, muted: bool },
+    /// Switch back to single-track playback (re-creates output from cached decode).
+    SwitchToOriginal,
 }

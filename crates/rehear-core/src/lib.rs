@@ -8,6 +8,9 @@ pub mod transport;
 pub use engine::Engine;
 pub use music::{semitone_distance, Key, MusicalKey, Scale, ALL_KEYS, ALL_SCALES};
 pub use dsp::analysis::analyze_bpm_from_path;
+pub use dsp::stems::{
+    cached_stems, is_demucs_available, separate as separate_stems, Stem, StemError, StemPaths,
+};
 pub use source::metadata::{
     fetch_musicbrainz_art, fetch_youtube_thumbnail, read_local_metadata, TrackMetadata,
 };

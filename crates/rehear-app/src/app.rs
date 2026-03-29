@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, Key as KbKey, Modifiers};
@@ -12,10 +13,11 @@ use iced::{Color, Element, Font, Length, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
-    analyze_bpm_from_path, enrich_track, fetch_musicbrainz_art, fetch_youtube_thumbnail,
-    read_local_metadata, semitone_distance, source::youtube, Engine, EngineCommand, Key,
-    LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, SpotifyCredentials,
-    SpotifyTrackInfo, TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
+    analyze_bpm_from_path, cached_stems, enrich_track, fetch_musicbrainz_art,
+    fetch_youtube_thumbnail, is_demucs_available, read_local_metadata, semitone_distance,
+    separate_stems, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
+    PlaybackState, Scale, SearchResult, Stem, StemPaths, SpotifyCredentials, SpotifyTrackInfo,
+    TrackMetadata, TransportStatus, ALL_KEYS, ALL_SCALES,
 };
 use tracing::{debug, info};
 
@@ -124,6 +126,26 @@ pub struct Rehear {
     source_key_from_spotify: bool,
     /// True when detected_bpm was populated by Spotify data.
     bpm_from_spotify: bool,
+
+    // Stem separation (demucs)
+    /// Whether `python3 -m demucs` is available on this system.
+    demucs_available: bool,
+    /// True while a demucs separation subprocess is running.
+    separating: bool,
+    /// Progress in [0.0, 1.0]; updated from a shared atomic polled in StatusTick.
+    separation_progress: f32,
+    /// Shared atomic written by the separation task, read by StatusTick.
+    separation_progress_atomic: Option<Arc<AtomicU32>>,
+    /// Paths to the separated stem wav files once demucs finishes.
+    stems_paths: Option<StemPaths>,
+    /// Mirrors engine stems_active from TransportStatus.
+    stems_active: bool,
+    /// Per-stem volume [0.0, 1.0]. Order: Vocals, Drums, Bass, Other.
+    stem_volumes: [f32; 4],
+    /// Per-stem mute flags.
+    stem_muted: [bool; 4],
+    /// When Some(i), only stem i is playing (solo mode).
+    stem_solo: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +224,20 @@ pub enum Message {
     /// Result of a Spotify enrichment fetch (None = not found or error).
     SpotifyEnriched(Option<SpotifyTrackInfo>),
 
+    // Stem separation
+    /// Start demucs separation for the current track.
+    SeparateTrack,
+    /// Demucs finished (Ok) or failed (Err).
+    StemsReady(Result<StemPaths, String>),
+    /// Switch engine back to the original single-track audio.
+    StemSwitchToOriginal,
+    /// Adjust per-stem volume (0.0 - 1.0). idx: 0=Vocals 1=Drums 2=Bass 3=Other.
+    StemVolumeChanged { idx: usize, vol: f32 },
+    /// Toggle mute for a stem.
+    StemToggleMute(usize),
+    /// Solo one stem (unmute it, mute all others). If already soloed, un-solo.
+    StemSolo(usize),
+
     // Keyboard shortcuts
     /// Toggle between play and pause based on current transport state.
     TogglePlayPause,
@@ -230,6 +266,7 @@ impl Rehear {
             .unwrap_or_else(|| std::env::temp_dir().join("rehear"));
 
         let spotify_creds = crate::config::load_spotify_credentials();
+        let demucs_available = is_demucs_available();
         let engine = Engine::new();
         let state = Self {
             engine,
@@ -273,6 +310,15 @@ impl Rehear {
             spotify_loading: false,
             source_key_from_spotify: false,
             bpm_from_spotify: false,
+            demucs_available,
+            separating: false,
+            separation_progress: 0.0,
+            separation_progress_atomic: None,
+            stems_paths: None,
+            stems_active: false,
+            stem_volumes: [1.0; 4],
+            stem_muted: [false; 4],
+            stem_solo: None,
         };
         (state, Task::none())
     }
@@ -337,6 +383,14 @@ impl Rehear {
                 self.spotify_loading = false;
                 self.source_key_from_spotify = false;
                 self.bpm_from_spotify = false;
+                self.separating = false;
+                self.separation_progress = 0.0;
+                self.separation_progress_atomic = None;
+                self.stems_paths = None;
+                self.stems_active = false;
+                self.stem_volumes = [1.0; 4];
+                self.stem_muted = [false; 4];
+                self.stem_solo = None;
                 info!(name = ?self.track_name, "file selected");
                 self.engine.send(EngineCommand::LoadFile(path.clone()));
                 // Kick off metadata read in a blocking thread.
@@ -395,7 +449,16 @@ impl Rehear {
                             status.position.as_secs_f64() / status.duration.as_secs_f64();
                     }
 
+                    self.stems_active = status.stems_active;
                     self.transport = Some(status);
+                }
+
+                // Poll separation progress from the shared atomic.
+                if self.separating {
+                    if let Some(ref atomic) = self.separation_progress_atomic {
+                        self.separation_progress =
+                            f32::from_bits(atomic.load(Ordering::Relaxed));
+                    }
                 }
 
                 if let Some(task) = bpm_task {
@@ -514,6 +577,14 @@ impl Rehear {
                 self.spotify_loading = false;
                 self.source_key_from_spotify = false;
                 self.bpm_from_spotify = false;
+                self.separating = false;
+                self.separation_progress = 0.0;
+                self.separation_progress_atomic = None;
+                self.stems_paths = None;
+                self.stems_active = false;
+                self.stem_volumes = [1.0; 4];
+                self.stem_muted = [false; 4];
+                self.stem_solo = None;
                 self.engine.send(EngineCommand::LoadFile(path.clone()));
                 // For YouTube tracks, read embedded tags (title from yt-dlp metadata)
                 // and also kick off thumbnail fetch.
@@ -820,6 +891,111 @@ impl Rehear {
                 if !bytes.is_empty() {
                     self.cover_art =
                         Some(iced::widget::image::Handle::from_bytes(bytes));
+                }
+            }
+
+            // -- Stem separation -------------------------------------------
+            Message::SeparateTrack => {
+                if let Some(path) = self.current_path.clone() {
+                    let cache_dir = self.cache_dir.clone();
+
+                    // If already cached, load immediately without re-running demucs.
+                    if let Some(cached) = cached_stems(&path, &cache_dir) {
+                        info!("using cached stems");
+                        self.stems_paths = Some(cached.clone());
+                        self.engine.send(EngineCommand::LoadStems {
+                            vocals: cached.vocals,
+                            drums: cached.drums,
+                            bass: cached.bass,
+                            other: cached.other,
+                        });
+                        return Task::none();
+                    }
+
+                    let progress_atomic = Arc::new(AtomicU32::new(0));
+                    self.separation_progress_atomic = Some(Arc::clone(&progress_atomic));
+                    self.separating = true;
+                    self.separation_progress = 0.0;
+
+                    return Task::perform(
+                        async move {
+                            let (tx, mut rx) =
+                                tokio::sync::mpsc::unbounded_channel::<f32>();
+                            // Forward progress updates to the shared atomic.
+                            let pa = Arc::clone(&progress_atomic);
+                            tokio::spawn(async move {
+                                while let Some(pct) = rx.recv().await {
+                                    pa.store(pct.to_bits(), Ordering::Relaxed);
+                                }
+                            });
+                            separate_stems(path, cache_dir, tx)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::StemsReady,
+                    );
+                }
+            }
+
+            Message::StemsReady(result) => {
+                self.separating = false;
+                self.separation_progress_atomic = None;
+                match result {
+                    Ok(paths) => {
+                        info!("stem separation complete, activating stems");
+                        self.stems_paths = Some(paths.clone());
+                        self.engine.send(EngineCommand::LoadStems {
+                            vocals: paths.vocals,
+                            drums: paths.drums,
+                            bass: paths.bass,
+                            other: paths.other,
+                        });
+                    }
+                    Err(e) => {
+                        info!(err = %e, "stem separation failed");
+                    }
+                }
+            }
+
+            Message::StemSwitchToOriginal => {
+                self.engine.send(EngineCommand::SwitchToOriginal);
+            }
+
+            Message::StemVolumeChanged { idx, vol } => {
+                if idx < 4 {
+                    self.stem_volumes[idx] = vol;
+                    self.engine.send(EngineCommand::SetStemVolume { idx, vol });
+                }
+            }
+
+            Message::StemToggleMute(idx) => {
+                if idx < 4 {
+                    // Toggling mute exits solo mode.
+                    self.stem_solo = None;
+                    self.stem_muted[idx] = !self.stem_muted[idx];
+                    self.engine
+                        .send(EngineCommand::SetStemMuted { idx, muted: self.stem_muted[idx] });
+                }
+            }
+
+            Message::StemSolo(idx) => {
+                if idx < 4 {
+                    if self.stem_solo == Some(idx) {
+                        // Un-solo: restore all stems.
+                        self.stem_solo = None;
+                        for i in 0..4 {
+                            self.stem_muted[i] = false;
+                            self.engine.send(EngineCommand::SetStemMuted { idx: i, muted: false });
+                        }
+                    } else {
+                        // Solo this stem: mute all others.
+                        self.stem_solo = Some(idx);
+                        for i in 0..4 {
+                            let muted = i != idx;
+                            self.stem_muted[i] = muted;
+                            self.engine.send(EngineCommand::SetStemMuted { idx: i, muted });
+                        }
+                    }
                 }
             }
 
@@ -1393,18 +1569,24 @@ impl Rehear {
 
         let bottom_row = row![pitch_panel, tempo_panel, loop_panel, count_panel].spacing(8);
 
-        let main: Element<'_, Message> = container(
-            column![
-                top_bar,
-                search_bar,
-                results_panel,
-                waveform,
-                timeline,
-                transport,
-                bottom_row,
-            ]
-            .spacing(12),
-        )
+        // -- Stems panel (only shown when demucs is available or stems exist) -
+        let stems_panel: Option<Element<'_, Message>> = self.build_stems_panel();
+
+        let mut main_col = column![
+            top_bar,
+            search_bar,
+            results_panel,
+            waveform,
+            timeline,
+            transport,
+            bottom_row,
+        ]
+        .spacing(12);
+        if let Some(panel) = stems_panel {
+            main_col = main_col.push(panel);
+        }
+
+        let main: Element<'_, Message> = container(main_col)
         .style(theme::root)
         // On macOS the titlebar is transparent and the content view is
         // full-size, so add extra top padding to clear the traffic-light
@@ -1427,6 +1609,112 @@ impl Rehear {
     // ---------------------------------------------------------------------------
     // View helpers
     // ---------------------------------------------------------------------------
+
+    /// Build the optional stems panel. Returns None when demucs is unavailable
+    /// and no stems have been loaded.
+    fn build_stems_panel(&self) -> Option<Element<'_, Message>> {
+        // Show the panel if demucs is available OR stems are already loaded.
+        if !self.demucs_available && self.stems_paths.is_none() {
+            return None;
+        }
+
+        // Header row: label + action button.
+        let action: Element<'_, Message> = if self.separating {
+            let pct = (self.separation_progress * 100.0) as u8;
+            text(format!("Separating... {pct}%"))
+                .size(11)
+                .style(theme::text_dim)
+                .into()
+        } else if self.stems_active {
+            button(text("Original").size(11))
+                .style(theme::btn)
+                .padding([2, 6])
+                .on_press(Message::StemSwitchToOriginal)
+                .into()
+        } else if self.demucs_available && self.current_path.is_some() {
+            let label = if self.stems_paths.is_some() { "Activate" } else { "Separate" };
+            button(text(label).size(11))
+                .style(theme::btn)
+                .padding([2, 6])
+                .on_press(Message::SeparateTrack)
+                .into()
+        } else {
+            text("").size(11).into()
+        };
+
+        let mut header = row![
+            text("STEMS").size(10).style(theme::text_dim).width(Length::Fill),
+        ];
+        header = header.push(action);
+
+        if !self.stems_active {
+            // Just show the header when stems aren't playing yet.
+            return Some(
+                container(column![header].spacing(8))
+                    .style(theme::card)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+
+        // Build per-stem rows.
+        let stem_rows: Vec<Element<'_, Message>> = Stem::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, stem)| {
+                let muted = self.stem_muted[i];
+                let soloed = self.stem_solo == Some(i);
+                let vol = self.stem_volumes[i];
+
+                let mute_style = if muted { theme::btn } else { theme::btn_active };
+                let solo_style = if soloed { theme::btn_active } else { theme::btn };
+
+                let mute_btn = button(text(stem.label()).size(11))
+                    .style(mute_style)
+                    .padding([2, 6])
+                    .on_press(Message::StemToggleMute(i));
+
+                let solo_btn = button(text("S").size(11))
+                    .style(solo_style)
+                    .padding([2, 6])
+                    .on_press(Message::StemSolo(i));
+
+                let vol_pct = format!("{:.0}%", vol * 100.0);
+
+                row![
+                    mute_btn,
+                    solo_btn,
+                    slider(0.0..=1.0, vol, move |v| Message::StemVolumeChanged { idx: i, vol: v })
+                        .step(0.01)
+                        .style(theme::slider_accent)
+                        .width(Length::Fill),
+                    text(vol_pct)
+                        .font(Font::MONOSPACE)
+                        .size(11)
+                        .width(38),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center)
+                .into()
+            })
+            .collect();
+
+        Some(
+            container(
+                column(
+                    std::iter::once(header.into())
+                        .chain(stem_rows)
+                        .collect::<Vec<_>>(),
+                )
+                .spacing(6),
+            )
+            .style(theme::card)
+            .padding(12)
+            .width(Length::Fill)
+            .into(),
+        )
+    }
 
     fn build_results_panel(&self) -> Element<'_, Message> {
         if let Some(ref err) = self.search_error {

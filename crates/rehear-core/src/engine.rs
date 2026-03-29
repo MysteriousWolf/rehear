@@ -98,6 +98,10 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     // When true a count-in just finished and main playback should start.
     let mut count_in_pending_play: bool = false;
     let mut last_status_log = Instant::now();
+    // Stem state
+    let mut in_stem_mode: bool = false;
+    // Cached original decoded audio so SwitchToOriginal doesn't re-read the file.
+    let mut original_audio: Option<DecodedAudio> = None;
 
     loop {
         // Drain all pending commands before sleeping.
@@ -120,6 +124,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                         &mut count_in_beats_per_bar,
                         &mut count_in_output,
                         &mut count_in_pending_play,
+                        &mut in_stem_mode,
+                        &mut original_audio,
                     ) {
                         let _ = status_tx.send(one_shot);
                     }
@@ -221,6 +227,7 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                 position: ao.position(),
                 duration,
                 loaded: None,
+                stems_active: in_stem_mode,
             };
             let _ = status_tx.send(status);
 
@@ -257,12 +264,16 @@ fn handle_command(
     count_in_beats_per_bar: &mut u8,
     count_in_output: &mut Option<AudioOutput>,
     count_in_pending_play: &mut bool,
+    in_stem_mode: &mut bool,
+    original_audio: &mut Option<DecodedAudio>,
 ) -> Option<TransportStatus> {
     debug!(?cmd, "engine command");
 
     match cmd {
         EngineCommand::LoadFile(path) => {
             *output = None;
+            *original_audio = None;
+            *in_stem_mode = false;
             *state = PlaybackState::Stopped;
             *duration = Duration::ZERO;
             *loop_wait_until = None;
@@ -281,7 +292,6 @@ fn handle_command(
                                 tempo_ratio,
                                 "track loaded"
                             );
-                            // Capture peak data before consuming audio into output.
                             let one_shot = TransportStatus {
                                 state: PlaybackState::Stopped,
                                 position: Duration::ZERO,
@@ -291,8 +301,10 @@ fn handle_command(
                                     channels: audio.channels,
                                     peaks: Arc::new(audio.peaks.clone()),
                                 }),
+                                stems_active: false,
                             };
                             *output = Some(ao);
+                            *original_audio = Some(audio);
                             return Some(one_shot);
                         }
                         Err(e) => error!(err = %e, "failed to open audio output"),
@@ -400,6 +412,83 @@ fn handle_command(
             *count_in_bpm = bpm;
             *count_in_beats_per_bar = beats_per_bar;
             debug!(bars, on_loop, bpm, beats_per_bar, "count-in configured");
+        }
+
+        // -- Stem commands --------------------------------------------------
+
+        EngineCommand::LoadStems { vocals, drums, bass, other } => {
+            let current_pos = output.as_ref().map(|ao| ao.position());
+            let current_playing = *state == PlaybackState::Playing;
+
+            info!("decoding stems (blocking engine thread briefly)");
+            let stem_paths = [vocals, drums, bass, other];
+
+            let decoded: Result<Vec<_>, _> = stem_paths
+                .iter()
+                .map(|p| decode_file(p).map_err(|e| format!("{e}")))
+                .collect();
+
+            match decoded {
+                Ok(stems) => {
+                    match AudioOutput::new_stems(&[&stems[0], &stems[1], &stems[2], &stems[3]]) {
+                        Ok(ao) => {
+                            ao.set_pitch_scale(semitones_to_ratio(*pitch_shift));
+                            ao.set_time_ratio(*tempo_ratio);
+                            if let Some(pos) = current_pos {
+                                ao.seek(pos);
+                            }
+                            if current_playing {
+                                ao.play();
+                            }
+                            *output = Some(ao);
+                            *in_stem_mode = true;
+                            info!("switched to stem mixing mode");
+                        }
+                        Err(e) => error!(err = %e, "failed to open stem audio output"),
+                    }
+                }
+                Err(e) => error!(err = %e, "failed to decode stem file"),
+            }
+        }
+
+        EngineCommand::SetStemVolume { idx, vol } => {
+            if let Some(ao) = output.as_ref() {
+                ao.set_stem_volume(idx, vol);
+            }
+        }
+
+        EngineCommand::SetStemMuted { idx, muted } => {
+            if let Some(ao) = output.as_ref() {
+                ao.set_stem_muted(idx, muted);
+            }
+        }
+
+        EngineCommand::SwitchToOriginal => {
+            if !*in_stem_mode {
+                return None;
+            }
+            if let Some(audio) = original_audio.as_ref() {
+                let current_pos = output.as_ref().map(|ao| ao.position());
+                let current_playing = *state == PlaybackState::Playing;
+                match AudioOutput::new(audio) {
+                    Ok(ao) => {
+                        ao.set_pitch_scale(semitones_to_ratio(*pitch_shift));
+                        ao.set_time_ratio(*tempo_ratio);
+                        if let Some(pos) = current_pos {
+                            ao.seek(pos);
+                        }
+                        if current_playing {
+                            ao.play();
+                        }
+                        *output = Some(ao);
+                        *in_stem_mode = false;
+                        info!("switched back to original audio");
+                    }
+                    Err(e) => error!(err = %e, "failed to reopen original audio output"),
+                }
+            } else {
+                warn!("SwitchToOriginal: no cached original audio");
+            }
         }
     }
 
