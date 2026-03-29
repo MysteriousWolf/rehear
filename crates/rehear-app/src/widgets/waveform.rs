@@ -22,13 +22,14 @@ use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Them
 // Colours
 // ---------------------------------------------------------------------------
 
-const BG: Color = Color { r: 0.08, g: 0.08, b: 0.10, a: 1.0 };
+// Waveform colours -- matched to the app's design-system palette.
+const BG: Color = Color { r: 0.102, g: 0.102, b: 0.180, a: 1.0 }; // theme::BG
 /// Waveform bars outside the loop region.
-const WAVE: Color = Color { r: 0.28, g: 0.32, b: 0.42, a: 1.0 };
-/// Waveform bars inside the loop region.
-const WAVE_LOOP: Color = Color { r: 0.22, g: 0.58, b: 0.92, a: 1.0 };
-/// Loop in/out marker lines.
-const MARKER: Color = Color { r: 0.12, g: 0.88, b: 0.38, a: 1.0 };
+const WAVE: Color = Color { r: 0.227, g: 0.227, b: 0.361, a: 1.0 }; // theme::BORDER
+/// Waveform bars inside the loop region -- success teal so the region stands out.
+const WAVE_LOOP: Color = Color { r: 0.306, g: 0.800, b: 0.639, a: 0.9 }; // theme::SUCCESS
+/// Loop in/out marker lines -- primary accent red.
+const MARKER: Color = Color { r: 0.914, g: 0.271, b: 0.376, a: 1.0 }; // theme::ACCENT
 /// Playback cursor.
 const CURSOR: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.90 };
 /// Hover position indicator.

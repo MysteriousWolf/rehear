@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, slider, text, text_input,
 };
-use iced::{Background, Color, Element, Length, Subscription, Task};
+use iced::{Color, Element, Font, Length, Subscription, Task};
+
+use crate::theme;
 use rehear_core::{
     analyze_bpm_from_path, fetch_musicbrainz_art, fetch_youtube_thumbnail, read_local_metadata,
     semitone_distance, source::youtube, Engine, EngineCommand, Key, LoopRegion, MusicalKey,
@@ -731,39 +733,30 @@ impl Rehear {
     pub fn view(&self) -> Element<'_, Message> {
         let loaded = self.transport.is_some();
 
-        // -- Top bar ---------------------------------------------------------
+        // -- Top bar: album art + track metadata + load button ---------------
         let load_btn = if self.loading {
-            button("Loading...")
+            button("Loading...").style(theme::btn)
         } else {
-            button("Load File").on_press(Message::LoadFile)
+            button("Load File").style(theme::btn).on_press(Message::LoadFile)
         };
 
-        // Album art thumbnail (80x80) or placeholder.
         let art_element: Element<'_, Message> = if let Some(ref handle) = self.cover_art {
             iced::widget::image(handle.clone())
-                .width(80)
-                .height(80)
+                .width(72)
+                .height(72)
                 .into()
         } else {
             container(
                 text(if self.cover_art_loading { "..." } else { "" })
-                    .size(10),
+                    .size(10)
+                    .style(theme::text_dim),
             )
-            .width(80)
-            .height(80)
-            .style(|_theme: &iced::Theme| iced::widget::container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.12, 0.12, 0.14))),
-                border: iced::Border {
-                    color: Color::from_rgb(0.2, 0.2, 0.25),
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            })
+            .width(72)
+            .height(72)
+            .style(theme::art_placeholder)
             .into()
         };
 
-        // Title / artist / album text block.
         let title_str = self
             .track_metadata
             .as_ref()
@@ -788,21 +781,17 @@ impl Rehear {
             .unwrap_or("");
 
         let meta_col: Element<'_, Message> = column![
-            text(title_str).size(15),
-            text(artist_str).size(12),
-            text(album_str).size(12),
+            text(title_str).size(16),
+            text(artist_str).size(12).style(theme::text_dim),
+            text(album_str).size(11).style(theme::text_dim),
         ]
-        .spacing(2)
+        .spacing(3)
         .width(Length::Fill)
         .into();
 
-        let top_bar = row![
-            art_element,
-            meta_col,
-            load_btn,
-        ]
-        .spacing(12)
-        .align_y(iced::alignment::Vertical::Center);
+        let top_bar = row![art_element, meta_col, load_btn]
+            .spacing(12)
+            .align_y(iced::alignment::Vertical::Center);
 
         // -- Search bar ------------------------------------------------------
         let source_picker = pick_list(
@@ -810,7 +799,9 @@ impl Rehear {
             Some(self.search_source.clone()),
             Message::SetSearchSource,
         )
-        .width(100);
+        .width(100)
+        .style(theme::pick_list_dark)
+        .menu_style(theme::pick_list_menu);
 
         let search_placeholder = match self.search_source {
             SearchSource::YouTube => "Search YouTube...",
@@ -819,6 +810,7 @@ impl Rehear {
         let search_input = text_input(search_placeholder, &self.search_query)
             .on_input(Message::SearchQueryChanged)
             .on_submit(Message::SearchSubmit)
+            .style(theme::text_input_dark)
             .width(Length::Fill);
 
         let search_btn_label = if self.searching {
@@ -830,9 +822,9 @@ impl Rehear {
             }
         };
         let search_btn = if self.searching {
-            button(search_btn_label)
+            button(search_btn_label).style(theme::btn)
         } else {
-            button(search_btn_label).on_press(Message::SearchSubmit)
+            button(search_btn_label).style(theme::btn).on_press(Message::SearchSubmit)
         };
         let search_bar = row![source_picker, search_input, search_btn].spacing(8);
 
@@ -862,16 +854,28 @@ impl Rehear {
         let hover_str = self.waveform_hover.map(fmt_duration_ms).unwrap_or_default();
         let pos_str = fmt_position(self.transport.as_ref());
         let seek = if loaded {
-            slider(0.0..=1.0, self.playback_pos, Message::Seek).width(Length::Fill)
+            slider(0.0..=1.0, self.playback_pos, Message::Seek)
+                .style(theme::slider_accent)
+                .width(Length::Fill)
         } else {
-            slider(0.0..=1.0, 0.0, |_| Message::Seek(0.0)).width(Length::Fill)
+            slider(0.0..=1.0, 0.0, |_| Message::Seek(0.0))
+                .style(theme::slider_accent)
+                .width(Length::Fill)
         };
         let loop_bar = self.build_loop_bar();
         let timeline = column![
             row![
-                text(pos_str).width(120),
+                text(pos_str)
+                    .font(Font::MONOSPACE)
+                    .size(13)
+                    .style(theme::text_dim)
+                    .width(140),
                 seek,
-                text(hover_str).width(80),
+                text(hover_str)
+                    .font(Font::MONOSPACE)
+                    .size(13)
+                    .style(theme::text_dim)
+                    .width(80),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
@@ -879,24 +883,40 @@ impl Rehear {
         ]
         .spacing(2);
 
-        // -- Transport controls ----------------------------------------------
+        // -- Transport controls (centred) ------------------------------------
         let is_playing = self
             .transport
             .as_ref()
             .map_or(false, |t| t.state == PlaybackState::Playing);
-        let play_pause = if is_playing {
-            button("Pause").on_press(Message::Pause)
+        let play_pause: Element<'_, Message> = if is_playing {
+            button(text("  ⏸  ").size(18))
+                .style(theme::btn_primary)
+                .on_press(Message::Pause)
+                .into()
         } else if loaded {
-            button("Play").on_press(Message::Play)
+            button(text("  ▶  ").size(18))
+                .style(theme::btn_primary)
+                .on_press(Message::Play)
+                .into()
         } else {
-            button("Play")
+            button(text("  ▶  ").size(18))
+                .style(theme::btn_primary)
+                .into()
         };
-        let stop_btn = if loaded {
-            button("Stop").on_press(Message::Stop)
+        let stop_btn: Element<'_, Message> = if loaded {
+            button(text("  ⏹  ").size(16))
+                .style(theme::btn)
+                .on_press(Message::Stop)
+                .into()
         } else {
-            button("Stop")
+            button(text("  ⏹  ").size(16)).style(theme::btn).into()
         };
-        let transport = row![stop_btn, play_pause].spacing(8);
+        let transport = container(
+            row![stop_btn, play_pause]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+        )
+        .center_x(Length::Fill);
 
         // -- Pitch panel -----------------------------------------------------
         let auto_shift_label = match (self.source_key, self.target_key) {
@@ -908,42 +928,59 @@ impl Rehear {
         } else {
             format!("{:+} st", self.semitone_shift)
         };
-        let pitch_panel = column![
-            text("Pitch").size(14),
-            row![
-                text("Source:").width(55),
-                pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
-                    .width(60),
-                pick_list(
-                    ALL_SCALES,
-                    self.source_key.map(|k| k.scale),
-                    Message::SetSourceScale
-                )
-                .width(70),
+        let pitch_panel = container(
+            column![
+                text("PITCH").size(10).style(theme::text_dim),
+                row![
+                    text("Source").size(12).style(theme::text_dim).width(48),
+                    pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
+                        .style(theme::pick_list_dark)
+                        .menu_style(theme::pick_list_menu)
+                        .width(58),
+                    pick_list(
+                        ALL_SCALES,
+                        self.source_key.map(|k| k.scale),
+                        Message::SetSourceScale,
+                    )
+                    .style(theme::pick_list_dark)
+                    .menu_style(theme::pick_list_menu)
+                    .width(68),
+                ]
+                .spacing(4),
+                row![
+                    text("Target").size(12).style(theme::text_dim).width(48),
+                    pick_list(ALL_KEYS, self.target_key.map(|k| k.root), Message::SetTargetRoot)
+                        .style(theme::pick_list_dark)
+                        .menu_style(theme::pick_list_menu)
+                        .width(58),
+                    pick_list(
+                        ALL_SCALES,
+                        self.target_key.map(|k| k.scale),
+                        Message::SetTargetScale,
+                    )
+                    .style(theme::pick_list_dark)
+                    .menu_style(theme::pick_list_menu)
+                    .width(68),
+                ]
+                .spacing(4),
+                text(auto_shift_label).size(12).style(theme::text_dim),
+                row![
+                    text("Fine").size(12).style(theme::text_dim).width(36),
+                    slider(-12..=12, self.semitone_shift, Message::SetSemitoneShift)
+                        .style(theme::slider_accent)
+                        .width(Length::Fill),
+                    text(shift_label)
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .width(42),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
             ]
-            .spacing(4),
-            row![
-                text("Target:").width(55),
-                pick_list(ALL_KEYS, self.target_key.map(|k| k.root), Message::SetTargetRoot)
-                    .width(60),
-                pick_list(
-                    ALL_SCALES,
-                    self.target_key.map(|k| k.scale),
-                    Message::SetTargetScale
-                )
-                .width(70),
-            ]
-            .spacing(4),
-            text(auto_shift_label),
-            row![
-                text("Fine:").width(40),
-                slider(-12..=12, self.semitone_shift, Message::SetSemitoneShift)
-                    .width(Length::Fill),
-                text(shift_label).width(45),
-            ]
-            .spacing(4),
-        ]
-        .spacing(5)
+            .spacing(8),
+        )
+        .style(theme::card)
+        .padding(12)
         .width(Length::Fill);
 
         // -- Tempo panel -----------------------------------------------------
@@ -952,114 +989,150 @@ impl Rehear {
             (false, Some(bpm)) => format!("{bpm:.1} BPM"),
             (false, None) => "-- BPM".into(),
         };
-
-        // "Currently: X.X BPM" when we know the source BPM.
         let currently_label = self.detected_bpm.map(|src| {
             let playing_bpm = (src * self.tempo_ratio * 10.0).round() / 10.0;
             format!("Playing: {playing_bpm:.1} BPM")
         });
-
         let tempo_pct = (self.tempo_ratio * 100.0).round() as u32;
-
-        let tap_btn = button("Tap").on_press(Message::TapTempo);
-
         let derived_ratio_label = match (self.detected_bpm, self.target_bpm) {
             (Some(src), Some(tgt)) if src > 0.0 => {
-                format!("-> {:.2}x", (tgt / src).clamp(0.25, 2.0))
+                format!("{:.2}x", (tgt / src).clamp(0.25, 2.0))
             }
             _ => String::new(),
         };
         let currently_row: Element<'_, Message> = match currently_label {
-            Some(label) => text(label).into(),
-            None => text("").into(),
+            Some(label) => text(label).size(12).style(theme::text_dim).into(),
+            None => text("").size(12).into(),
         };
-        let tempo_panel = column![
-            row![
-                text("Tempo").size(14),
-                text(detected_label).width(Length::Fill),
-                tap_btn,
+        let tempo_panel = container(
+            column![
+                row![
+                    text("TEMPO").size(10).style(theme::text_dim).width(Length::Fill),
+                    text(detected_label)
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                        .width(Length::Shrink),
+                    button("Tap").style(theme::btn).on_press(Message::TapTempo),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+                row![
+                    text("Target").size(12).style(theme::text_dim).width(48),
+                    text_input("--", &self.target_bpm_str)
+                        .on_input(Message::TargetBpmChanged)
+                        .style(theme::text_input_dark)
+                        .width(60),
+                    text("BPM").size(12).style(theme::text_dim),
+                    text(derived_ratio_label)
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .width(Length::Fill),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                currently_row,
+                row![
+                    slider(0.25..=2.0, self.tempo_ratio, Message::SetTempoRatio)
+                        .step(0.01)
+                        .style(theme::slider_accent)
+                        .width(Length::Fill),
+                    text(format!("{tempo_pct}%"))
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .width(42),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
             ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-            row![
-                text("Target:").width(55),
-                text_input("-- BPM", &self.target_bpm_str)
-                    .on_input(Message::TargetBpmChanged)
-                    .width(70),
-                text("BPM").width(30),
-                text(derived_ratio_label),
-            ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center),
-            currently_row,
-            row![
-                slider(0.25..=2.0, self.tempo_ratio, Message::SetTempoRatio)
-                    .step(0.01)
-                    .width(Length::Fill),
-                text(format!("{tempo_pct}%")).width(45),
-            ]
-            .spacing(4),
-        ]
-        .spacing(5)
+            .spacing(8),
+        )
+        .style(theme::card)
+        .padding(12)
         .width(Length::Fill);
 
         // -- Loop panel ------------------------------------------------------
         let loop_in_str = fmt_loop_time(self.loop_in);
         let loop_out_str = fmt_loop_time(self.loop_out);
-        let loop_panel = column![
-            text("Loop").size(14),
-            row![
-                button(if self.loop_enabled { "Loop: ON" } else { "Loop: OFF" })
-                    .on_press(Message::ToggleLoop),
-                button("Clear").on_press(Message::ClearLoop),
+        let loop_toggle_style = if self.loop_enabled { theme::btn_active } else { theme::btn };
+        let loop_panel = container(
+            column![
+                text("LOOP").size(10).style(theme::text_dim),
+                row![
+                    button(if self.loop_enabled { "ON" } else { "OFF" })
+                        .style(loop_toggle_style)
+                        .on_press(Message::ToggleLoop),
+                    button("Clear").style(theme::btn).on_press(Message::ClearLoop),
+                ]
+                .spacing(4),
+                row![
+                    button("In").style(theme::btn).on_press(Message::SetLoopIn),
+                    text(loop_in_str)
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .style(theme::text_dim)
+                        .width(Length::Fill),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                row![
+                    button("Out").style(theme::btn).on_press(Message::SetLoopOut),
+                    text(loop_out_str)
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .style(theme::text_dim)
+                        .width(Length::Fill),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                row![
+                    text("Delay").size(12).style(theme::text_dim).width(40),
+                    slider(0u32..=5000u32, self.loop_delay_ms, Message::SetLoopDelay)
+                        .step(100u32)
+                        .style(theme::slider_accent)
+                        .width(Length::Fill),
+                    text(format!("{} ms", self.loop_delay_ms))
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .width(52),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
             ]
-            .spacing(4),
-            row![
-                button("Set In").on_press(Message::SetLoopIn),
-                text(loop_in_str).width(Length::Fill),
-            ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center),
-            row![
-                button("Set Out").on_press(Message::SetLoopOut),
-                text(loop_out_str).width(Length::Fill),
-            ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center),
-            row![
-                text("Delay:").width(45),
-                slider(0u32..=5000u32, self.loop_delay_ms, Message::SetLoopDelay)
-                    .step(100u32)
-                    .width(Length::Fill),
-                text(format!("{} ms", self.loop_delay_ms)).width(55),
-            ]
-            .spacing(4),
-        ]
-        .spacing(5)
+            .spacing(8),
+        )
+        .style(theme::card)
+        .padding(12)
         .width(Length::Fill);
 
         // -- Count-in panel --------------------------------------------------
-        let count_panel = column![
-            text("Count-in").size(14),
-            button(if self.count_in_enabled {
-                "Count-in: ON"
-            } else {
-                "Count-in: OFF"
-            })
-            .on_press(Message::ToggleCountIn),
-            row![
-                text("Bars:").width(40),
-                slider(1u8..=8u8, self.count_in_bars, Message::SetCountInBars)
-                    .width(Length::Fill),
-                text(format!("{}", self.count_in_bars)).width(20),
+        let count_toggle_style =
+            if self.count_in_enabled { theme::btn_active } else { theme::btn };
+        let count_panel = container(
+            column![
+                text("COUNT-IN").size(10).style(theme::text_dim),
+                button(if self.count_in_enabled { "ON" } else { "OFF" })
+                    .style(count_toggle_style)
+                    .on_press(Message::ToggleCountIn),
+                row![
+                    text("Bars").size(12).style(theme::text_dim).width(36),
+                    slider(1u8..=8u8, self.count_in_bars, Message::SetCountInBars)
+                        .style(theme::slider_accent)
+                        .width(Length::Fill),
+                    text(format!("{}", self.count_in_bars))
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .width(20),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
             ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center),
-        ]
-        .spacing(5)
+            .spacing(8),
+        )
+        .style(theme::card)
+        .padding(12)
         .width(Length::Fill);
 
-        let bottom_row = row![pitch_panel, tempo_panel, loop_panel, count_panel].spacing(16);
+        let bottom_row = row![pitch_panel, tempo_panel, loop_panel, count_panel].spacing(8);
 
         container(
             column![
@@ -1073,6 +1146,7 @@ impl Rehear {
             ]
             .spacing(12),
         )
+        .style(theme::root)
         // On macOS the titlebar is transparent and the content view is
         // full-size, so add extra top padding to clear the traffic-light
         // buttons (~28 pt tall) while keeping 16 pt on all other sides.
@@ -1090,24 +1164,22 @@ impl Rehear {
     // ---------------------------------------------------------------------------
 
     fn build_results_panel(&self) -> Element<'_, Message> {
-        let error_style = |_theme: &iced::Theme| iced::widget::text::Style {
-            color: Some(Color::from_rgb(0.9, 0.3, 0.3)),
-        };
-
         if let Some(ref err) = self.search_error {
             return text(format!("Search error: {err}"))
-                .style(error_style)
+                .style(theme::text_error)
+                .size(12)
                 .width(Length::Fill)
                 .into();
         }
         if let Some(ref err) = self.download_error {
             return text(format!("Download error: {err}"))
-                .style(error_style)
+                .style(theme::text_error)
+                .size(12)
                 .width(Length::Fill)
                 .into();
         }
         if self.searching {
-            return text("Searching...").width(Length::Fill).into();
+            return text("Searching...").size(12).style(theme::text_dim).width(Length::Fill).into();
         }
         if self.search_results.is_empty() {
             return row![].width(Length::Fill).into();
@@ -1119,7 +1191,7 @@ impl Rehear {
             .map(|r| self.build_result_row(r))
             .collect();
 
-        scrollable(column(items).spacing(4).width(Length::Fill))
+        scrollable(column(items).spacing(2).width(Length::Fill))
             .height(Length::Fixed(180.0))
             .width(Length::Fill)
             .into()
@@ -1128,25 +1200,41 @@ impl Rehear {
     fn build_result_row<'a>(&self, r: &'a SearchResult) -> Element<'a, Message> {
         let is_downloading = self.downloading.as_deref() == Some(&r.id);
         let btn = if is_downloading {
-            button("Downloading...")
+            button("Downloading...").style(theme::btn)
         } else if self.downloading.is_some() {
-            button("Load")
+            button("Load").style(theme::btn)
         } else {
-            button("Load").on_press(Message::DownloadStart(r.id.clone()))
+            button("Load")
+                .style(theme::btn)
+                .on_press(Message::DownloadStart(r.id.clone()))
         };
 
-        row![
-            column![
-                text(r.title.as_str()),
-                text(format!("{} -- {}", r.channel, r.fmt_duration())).width(Length::Fill),
+        container(
+            row![
+                column![
+                    text(r.title.as_str()).size(13),
+                    text(format!("{} -- {}", r.channel, r.fmt_duration()))
+                        .size(11)
+                        .style(theme::text_dim)
+                        .width(Length::Fill),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                btn,
             ]
-            .spacing(2)
-            .width(Length::Fill),
-            btn,
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center)
-        .padding(4)
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center)
+            .padding(6),
+        )
+        .style(|_theme: &iced::Theme| iced::widget::container::Style {
+            border: iced::Border {
+                color: Color { a: 0.25, ..theme::BORDER },
+                width: 0.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(Length::Fill)
         .into()
     }
 
@@ -1174,22 +1262,20 @@ impl Rehear {
         let bar = row![
             container(text(""))
                 .width(Length::FillPortion(left))
-                .height(Length::Fixed(4.0)),
+                .height(Length::Fixed(3.0)),
             container(text(""))
                 .width(Length::FillPortion(mid))
-                .height(Length::Fixed(4.0))
-                .style(|_theme: &iced::Theme| iced::widget::container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.2, 0.6, 1.0, 0.55))),
-                    ..Default::default()
-                }),
+                .height(Length::Fixed(3.0))
+                .style(theme::loop_region_fill),
             container(text(""))
                 .width(Length::FillPortion(right))
-                .height(Length::Fixed(4.0)),
+                .height(Length::Fixed(3.0)),
         ]
         .width(Length::Fill);
 
+        // Indent the bar by the fixed width of the position text column (140 px).
         row![
-            container(text("")).width(Length::Fixed(128.0)),
+            container(text("")).width(Length::Fixed(148.0)),
             bar,
         ]
         .into()

@@ -1,4 +1,5 @@
 mod app;
+mod theme;
 mod widgets;
 
 use app::Rehear;
@@ -19,9 +20,14 @@ fn main() -> iced::Result {
 
     iced::application(Rehear::new, Rehear::update, Rehear::view)
         .subscription(Rehear::subscription)
+        .theme(rehear_theme)
         .title("Rehear")
         .window(window)
         .run()
+}
+
+fn rehear_theme(_: &Rehear) -> iced::Theme {
+    theme::app_theme()
 }
 
 fn window_settings() -> iced::window::Settings {
