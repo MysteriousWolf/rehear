@@ -134,8 +134,6 @@ pub struct Rehear {
     export_progress_atomic: Option<Arc<AtomicU32>>,
     /// Number of loop repetitions to include when exporting with a loop.
     export_repetitions: u32,
-    /// Raw text in the export reps input box.
-    export_reps_str: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -234,9 +232,6 @@ pub enum Message {
     ExportPathSelected(PathBuf),
     /// Export finished (Ok) or failed (Err).
     ExportDone(Result<(), String>),
-    /// User typed in the loop-repetitions box.
-    ExportRepsChanged(String),
-
     // Keyboard shortcuts
     /// Toggle between play and pause based on current transport state.
     TogglePlayPause,
@@ -324,7 +319,6 @@ impl Rehear {
             export_progress: 0.0,
             export_progress_atomic: None,
             export_repetitions: 10,
-            export_reps_str: "10".to_string(),
         };
         (state, Task::none())
     }
@@ -1132,13 +1126,6 @@ impl Rehear {
                 }
             }
 
-            Message::ExportRepsChanged(s) => {
-                self.export_reps_str = s.clone();
-                if let Ok(n) = s.trim().parse::<u32>() {
-                    self.export_repetitions = n.max(1);
-                }
-            }
-
             // -- Keyboard shortcuts ----------------------------------------
             Message::TogglePlayPause => {
                 let is_playing = self
@@ -1330,7 +1317,7 @@ impl Rehear {
             .style(theme::text_input_dark)
             .width(Length::Fill);
 
-        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(16).height(16);
+        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(20).height(20);
         let file_pick_btn = button(folder_icon)
             .style(theme::btn)
             .padding([5, 10])
@@ -1341,7 +1328,20 @@ impl Rehear {
         } else {
             button("Search").style(theme::btn).padding([5, 10]).on_press(Message::SearchSubmit)
         };
-        let search_bar = row![search_input, file_pick_btn, search_btn].spacing(8);
+
+        let export_icon = svg(svg::Handle::from_memory(icons::EXPORT)).width(20).height(20);
+        let export_btn: Element<'_, Message> = if self.exporting {
+            let pct = (self.export_progress * 100.0) as u8;
+            button(text(format!("{pct}%")).size(12))
+                .style(theme::btn)
+                .padding([5, 10])
+                .into()
+        } else {
+            let b = button(export_icon).style(theme::btn).padding([5, 10]);
+            if loaded { b.on_press(Message::ExportTrack).into() } else { b.into() }
+        };
+
+        let search_bar = row![search_input, file_pick_btn, search_btn, export_btn].spacing(8);
 
         // -- Search results / status ----------------------------------------
         let results_panel = self.build_results_panel();
@@ -1721,13 +1721,6 @@ impl Rehear {
         // -- Stems panel (only shown when demucs is available or stems exist) -
         let stems_panel: Option<Element<'_, Message>> = self.build_stems_panel();
 
-        // -- Export panel (only shown when a track is loaded) ----------------
-        let export_panel: Option<Element<'_, Message>> = if loaded {
-            Some(self.build_export_panel())
-        } else {
-            None
-        };
-
         let mut main_col = column![
             top_bar,
             search_bar,
@@ -1739,9 +1732,6 @@ impl Rehear {
         ]
         .spacing(12);
         if let Some(panel) = stems_panel {
-            main_col = main_col.push(panel);
-        }
-        if let Some(panel) = export_panel {
             main_col = main_col.push(panel);
         }
 
@@ -1873,52 +1863,6 @@ impl Rehear {
             .width(Length::Fill)
             .into(),
         )
-    }
-
-    fn build_export_panel(&self) -> Element<'_, Message> {
-        let action: Element<'_, Message> = if self.exporting {
-            let pct = (self.export_progress * 100.0) as u8;
-            text(format!("Exporting... {pct}%"))
-                .size(11)
-                .style(theme::text_dim)
-                .into()
-        } else {
-            button(svg(svg::Handle::from_memory(icons::EXPORT)).width(20).height(20))
-                .style(theme::btn)
-                .padding([4, 8])
-                .on_press(Message::ExportTrack)
-                .into()
-        };
-
-        let has_loop = self.loop_enabled && self.loop_in.is_some() && self.loop_out.is_some();
-        let reps_row: Element<'_, Message> = if has_loop {
-            row![
-                text("Reps").size(12).style(theme::text_dim).width(36),
-                text_input("10", &self.export_reps_str)
-                    .on_input(Message::ExportRepsChanged)
-                    .width(48)
-                    .size(12),
-            ]
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center)
-            .into()
-        } else {
-            row![].into()
-        };
-
-        let header = row![
-            text("EXPORT").size(10).style(theme::text_dim).width(Length::Fill),
-            reps_row,
-            action,
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
-
-        container(header)
-            .style(theme::card)
-            .padding(12)
-            .width(Length::Fill)
-            .into()
     }
 
     fn build_results_panel(&self) -> Element<'_, Message> {
