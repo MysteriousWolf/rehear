@@ -1330,16 +1330,16 @@ impl Rehear {
             .style(theme::text_input_dark)
             .width(Length::Fill);
 
-        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(18).height(18);
+        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(16).height(16);
         let file_pick_btn = button(folder_icon)
             .style(theme::btn)
-            .padding([3, 6])
+            .padding([5, 10])
             .on_press(Message::LoadFile);
 
         let search_btn = if self.searching {
-            button("Searching...").style(theme::btn)
+            button("Searching...").style(theme::btn).padding([5, 10])
         } else {
-            button("Search").style(theme::btn).on_press(Message::SearchSubmit)
+            button("Search").style(theme::btn).padding([5, 10]).on_press(Message::SearchSubmit)
         };
         let search_bar = row![search_input, file_pick_btn, search_btn].spacing(8);
 
@@ -1458,9 +1458,9 @@ impl Rehear {
             && self.current_path.is_some()
         {
             let label = if self.spotify_loading { "..." } else { "Spotify" };
-            let btn = button(text(label).size(11))
+            let btn = button(text(label).size(12))
                 .style(theme::btn)
-                .padding([2, 6]);
+                .padding([4, 8]);
             let btn = if self.spotify_loading {
                 btn
             } else {
@@ -1573,7 +1573,7 @@ impl Rehear {
                         .size(13)
                         .width(Length::Shrink),
                     {
-                        let b = button("Tap").style(theme::btn);
+                        let b = button("Tap").style(theme::btn).padding([5, 10]);
                         if loaded { b.on_press(Message::TapTempo) } else { b }
                     },
                 ]
@@ -1627,18 +1627,18 @@ impl Rehear {
                 row![
                     {
                         let b = button(if self.loop_enabled { "ON" } else { "OFF" })
-                            .style(loop_toggle_style);
+                            .style(loop_toggle_style).padding([5, 10]);
                         if loaded { b.on_press(Message::ToggleLoop) } else { b }
                     },
                     {
-                        let b = button("Clear").style(theme::btn);
+                        let b = button("Clear").style(theme::btn).padding([5, 10]);
                         if loaded { b.on_press(Message::ClearLoop) } else { b }
                     },
                 ]
                 .spacing(4),
                 row![
                     {
-                        let b = button("In").style(theme::btn);
+                        let b = button("In").style(theme::btn).padding([5, 10]);
                         if loaded { b.on_press(Message::SetLoopIn) } else { b }
                     },
                     text(loop_in_str)
@@ -1651,7 +1651,7 @@ impl Rehear {
                 .align_y(iced::alignment::Vertical::Center),
                 row![
                     {
-                        let b = button("Out").style(theme::btn);
+                        let b = button("Out").style(theme::btn).padding([5, 10]);
                         if loaded { b.on_press(Message::SetLoopOut) } else { b }
                     },
                     text(loop_out_str)
@@ -1692,7 +1692,7 @@ impl Rehear {
                 text("COUNT-IN").size(10).style(theme::text_dim),
                 {
                     let b = button(if self.count_in_enabled { "ON" } else { "OFF" })
-                        .style(count_toggle_style);
+                        .style(count_toggle_style).padding([5, 10]);
                     if loaded { b.on_press(Message::ToggleCountIn) } else { b }
                 },
                 row![
@@ -1785,20 +1785,20 @@ impl Rehear {
                 .style(theme::text_dim)
                 .into()
         } else if self.stems_active {
-            button(text("Original").size(11))
+            button(text("Original").size(12))
                 .style(theme::btn)
-                .padding([2, 6])
+                .padding([4, 8])
                 .on_press(Message::StemSwitchToOriginal)
                 .into()
         } else if self.demucs_available && self.current_path.is_some() {
             let label = if self.stems_paths.is_some() { "Activate" } else { "Separate" };
-            button(text(label).size(11))
+            button(text(label).size(12))
                 .style(theme::btn)
-                .padding([2, 6])
+                .padding([4, 8])
                 .on_press(Message::SeparateTrack)
                 .into()
         } else {
-            text("").size(11).into()
+            text("").size(12).into()
         };
 
         let mut header = row![
@@ -1829,14 +1829,14 @@ impl Rehear {
                 let mute_style = if muted { theme::btn } else { theme::btn_active };
                 let solo_style = if soloed { theme::btn_active } else { theme::btn };
 
-                let mute_btn = button(text(stem.label()).size(11))
+                let mute_btn = button(text(stem.label()).size(12))
                     .style(mute_style)
-                    .padding([2, 6])
+                    .padding([4, 8])
                     .on_press(Message::StemToggleMute(i));
 
-                let solo_btn = button(text("S").size(11))
+                let solo_btn = button(text("S").size(12))
                     .style(solo_style)
-                    .padding([2, 6])
+                    .padding([4, 8])
                     .on_press(Message::StemSolo(i));
 
                 let vol_pct = format!("{:.0}%", vol * 100.0);
@@ -1850,7 +1850,7 @@ impl Rehear {
                         .width(Length::Fill),
                     text(vol_pct)
                         .font(Font::MONOSPACE)
-                        .size(11)
+                        .size(12)
                         .width(38),
                 ]
                 .spacing(4)
@@ -1885,7 +1885,7 @@ impl Rehear {
         } else {
             button(svg(svg::Handle::from_memory(icons::EXPORT)).width(20).height(20))
                 .style(theme::btn)
-                .padding([2, 6])
+                .padding([4, 8])
                 .on_press(Message::ExportTrack)
                 .into()
         };
@@ -1958,12 +1958,13 @@ impl Rehear {
     fn build_result_row<'a>(&self, r: &'a SearchResult) -> Element<'a, Message> {
         let is_downloading = self.downloading.as_deref() == Some(&r.id);
         let btn = if is_downloading {
-            button("Downloading...").style(theme::btn)
+            button("Downloading...").style(theme::btn).padding([5, 10])
         } else if self.downloading.is_some() {
-            button("Load").style(theme::btn)
+            button("Load").style(theme::btn).padding([5, 10])
         } else {
             button("Load")
                 .style(theme::btn)
+                .padding([5, 10])
                 .on_press(Message::DownloadStart(r.id.clone()))
         };
 
