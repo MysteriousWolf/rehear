@@ -1,0 +1,32 @@
+[
+  {
+    "label": "run",
+    "command": "cargo run -p rehear-app",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": false
+  },
+  {
+    "label": "test",
+    "command": "cargo test -p rehear-core",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": false
+  },
+  {
+    "label": "check",
+    "command": "cargo check --workspace",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": false
+  },
+  {
+    "label": "clippy",
+    "command": "cargo clippy --workspace",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": false
+  },
+  {
+    "label": "fmt",
+    "command": "cargo fmt --all",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": false
+  }
+]
