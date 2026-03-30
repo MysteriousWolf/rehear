@@ -14,9 +14,7 @@ use tracing::{debug, info, warn};
 
 #[derive(Debug, Error)]
 pub enum YtDlpError {
-    #[error(
-        "yt-dlp not found -- install it with `brew install yt-dlp` or `pip install yt-dlp`"
-    )]
+    #[error("yt-dlp not found -- install it with `brew install yt-dlp` or `pip install yt-dlp`")]
     NotFound,
     #[error("yt-dlp exited with code {0}:\n{1}")]
     ProcessFailed(i32, String),
@@ -235,13 +233,8 @@ fn lossy_trimmed(bytes: &[u8]) -> String {
 }
 
 fn find_by_prefix(dir: &Path, prefix: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .find_map(|e| {
-            let name = e.file_name();
-            name.to_str()?
-                .starts_with(prefix)
-                .then(|| e.path())
-        })
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        name.to_str()?.starts_with(prefix).then(|| e.path())
+    })
 }

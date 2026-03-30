@@ -37,18 +37,18 @@ pub fn generate_clicks(bpm: f64, bars: u8, beats_per_bar: u8, sample_rate: u32) 
 
     info!(
         bars,
-        beats_per_bar,
-        bpm,
-        sample_rate,
-        total_samples,
-        "generating count-in clicks"
+        beats_per_bar, bpm, sample_rate, total_samples, "generating count-in clicks"
     );
 
     let mut out = vec![0.0f32; total_samples];
 
     for beat in 0..total_beats {
         let is_downbeat = beat % beats_per_bar as usize == 0;
-        let freq = if is_downbeat { DOWNBEAT_FREQ } else { BEAT_FREQ };
+        let freq = if is_downbeat {
+            DOWNBEAT_FREQ
+        } else {
+            BEAT_FREQ
+        };
         let amp = if is_downbeat { DOWNBEAT_AMP } else { BEAT_AMP };
         let start = beat * beat_samples;
 

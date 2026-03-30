@@ -67,10 +67,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, DecodeError> {
     let codec_params = track.codec_params.clone();
 
     let sample_rate = codec_params.sample_rate.unwrap_or(44100);
-    let channels = codec_params
-        .channels
-        .map(|c| c.count() as u16)
-        .unwrap_or(2);
+    let channels = codec_params.channels.map(|c| c.count() as u16).unwrap_or(2);
 
     debug!(
         codec = ?codec_params.codec,
@@ -88,9 +85,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, DecodeError> {
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(SymphoniaError::IoError(e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
             Err(SymphoniaError::ResetRequired) => {

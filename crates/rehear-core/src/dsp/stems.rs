@@ -111,9 +111,8 @@ pub fn stem_dir(input: &Path, output_base: &Path) -> Option<PathBuf> {
 /// Return cached paths if all four wav files already exist (skip re-separation).
 pub fn cached_stems(input: &Path, output_base: &Path) -> Option<StemPaths> {
     let dir = stem_dir(input, output_base)?;
-    build_stem_paths(&dir).filter(|p| {
-        p.vocals.exists() && p.drums.exists() && p.bass.exists() && p.other.exists()
-    })
+    build_stem_paths(&dir)
+        .filter(|p| p.vocals.exists() && p.drums.exists() && p.bass.exists() && p.other.exists())
 }
 
 // ---------------------------------------------------------------------------

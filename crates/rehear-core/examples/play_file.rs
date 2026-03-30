@@ -4,7 +4,6 @@
 ///   cargo run -p rehear-core --example play_file -- /path/to/song.mp3
 ///
 /// Press Enter to stop early.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,8 +12,8 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("rehear=debug,info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("rehear=debug,info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(true)

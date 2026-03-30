@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use super::buffer::PlaybackCursor;
 use super::decoder::DecodedAudio;
-use crate::dsp::stretch::{PitchTempoProcessor, MAX_BLOCK};
+use crate::dsp::stretch::{MAX_BLOCK, PitchTempoProcessor};
 
 #[derive(Debug, Error)]
 pub enum OutputError {
@@ -103,8 +103,7 @@ impl AudioOutput {
         if output_rate != audio.sample_rate {
             warn!(
                 source_rate = audio.sample_rate,
-                output_rate,
-                "sample rate mismatch; rubberband will compensate via time ratio"
+                output_rate, "sample rate mismatch; rubberband will compensate via time ratio"
             );
         }
 
@@ -123,21 +122,39 @@ impl AudioOutput {
 
         let stream = match sample_format {
             SampleFormat::F32 => build_stream::<f32>(
-                &device, &stream_config,
-                samples, frame_arc, params_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                samples,
+                frame_arc,
+                params_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| f,
             )?,
             SampleFormat::I16 => build_stream::<i16>(
-                &device, &stream_config,
-                samples, frame_arc, params_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                samples,
+                frame_arc,
+                params_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
             )?,
             SampleFormat::U16 => build_stream::<u16>(
-                &device, &stream_config,
-                samples, frame_arc, params_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                samples,
+                frame_arc,
+                params_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| ((f + 1.0) * 0.5 * u16::MAX as f32) as u16,
             )?,
             other => return Err(OutputError::UnsupportedFormat(other)),
@@ -146,7 +163,12 @@ impl AudioOutput {
         stream.play()?;
         info!("audio stream started");
 
-        Ok(Self { _stream: stream, cursor, params, stem_params: None })
+        Ok(Self {
+            _stream: stream,
+            cursor,
+            params,
+            stem_params: None,
+        })
     }
 
     /// Create a stem-mixing audio output. Each of the four `stems` goes
@@ -178,31 +200,50 @@ impl AudioOutput {
         let params = SharedParams::new();
         let stem_params = StemParams::new();
 
-        let all_samples: Vec<Arc<Vec<f32>>> = stems
-            .iter()
-            .map(|s| Arc::clone(&s.samples))
-            .collect();
+        let all_samples: Vec<Arc<Vec<f32>>> =
+            stems.iter().map(|s| Arc::clone(&s.samples)).collect();
         let frame_arc = cursor.frame_arc();
         let params_cb = Arc::clone(&params);
         let sp_cb = Arc::clone(&stem_params);
 
         let stream = match sample_format {
             SampleFormat::F32 => build_stream_stems::<f32>(
-                &device, &stream_config,
-                all_samples, frame_arc, params_cb, sp_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                all_samples,
+                frame_arc,
+                params_cb,
+                sp_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| f,
             )?,
             SampleFormat::I16 => build_stream_stems::<i16>(
-                &device, &stream_config,
-                all_samples, frame_arc, params_cb, sp_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                all_samples,
+                frame_arc,
+                params_cb,
+                sp_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| (f.clamp(-1.0, 1.0) * i16::MAX as f32) as i16,
             )?,
             SampleFormat::U16 => build_stream_stems::<u16>(
-                &device, &stream_config,
-                all_samples, frame_arc, params_cb, sp_cb,
-                decoded_ch, output_ch, total_frames, output_rate,
+                &device,
+                &stream_config,
+                all_samples,
+                frame_arc,
+                params_cb,
+                sp_cb,
+                decoded_ch,
+                output_ch,
+                total_frames,
+                output_rate,
                 |f| ((f + 1.0) * 0.5 * u16::MAX as f32) as u16,
             )?,
             other => return Err(OutputError::UnsupportedFormat(other)),
@@ -301,7 +342,13 @@ fn choose_config(
     let matched = device
         .supported_output_configs()?
         .filter(|c| c.min_sample_rate() <= sr && sr <= c.max_sample_rate())
-        .min_by_key(|c| if c.sample_format() == SampleFormat::F32 { 0u8 } else { 1 });
+        .min_by_key(|c| {
+            if c.sample_format() == SampleFormat::F32 {
+                0u8
+            } else {
+                1
+            }
+        });
 
     if let Some(range) = matched {
         return Ok(range.with_sample_rate(sr));

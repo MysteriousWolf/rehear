@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use iced::keyboard::{self, Key as KbKey, Modifiers};
 use iced::keyboard::key::Named;
+use iced::keyboard::{self, Key as KbKey, Modifiers};
 use iced::widget::{
     button, column, container, pick_list, row, scrollable, slider, svg, text, text_input,
 };
@@ -12,12 +12,12 @@ use iced::{Color, Element, Font, Length, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
+    ALL_KEYS, ALL_SCALES, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
+    ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult,
+    SpotifyCredentials, SpotifyTrackInfo, Stem, StemPaths, TrackMetadata, TransportStatus,
     analyze_bpm_from_path, cached_stems, enrich_track, export_track, fetch_musicbrainz_art,
     fetch_youtube_thumbnail, is_demucs_available, read_local_metadata, semitone_distance,
-    separate_stems, source::youtube, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
-    ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult, Stem,
-    StemPaths, SpotifyCredentials, SpotifyTrackInfo, TrackMetadata, TransportStatus, ALL_KEYS,
-    ALL_SCALES,
+    separate_stems, source::youtube,
 };
 use tracing::{debug, info};
 
@@ -235,7 +235,10 @@ pub enum Message {
     /// Switch engine back to the original single-track audio.
     StemSwitchToOriginal,
     /// Adjust per-stem volume (0.0 - 1.0). idx: 0=Vocals 1=Drums 2=Bass 3=Other.
-    StemVolumeChanged { idx: usize, vol: f32 },
+    StemVolumeChanged {
+        idx: usize,
+        vol: f32,
+    },
     /// Toggle mute for a stem.
     StemToggleMute(usize),
     /// Solo one stem (unmute it, mute all others). If already soloed, un-solo.
@@ -478,8 +481,7 @@ impl Rehear {
                 // Poll separation progress from the shared atomic.
                 if self.separating {
                     if let Some(ref atomic) = self.separation_progress_atomic {
-                        self.separation_progress =
-                            f32::from_bits(atomic.load(Ordering::Relaxed));
+                        self.separation_progress = f32::from_bits(atomic.load(Ordering::Relaxed));
                     }
                 }
 
@@ -550,13 +552,12 @@ impl Rehear {
                 // YouTube search
                 self.searching = true;
                 info!(%query, "submitting YouTube search");
-                return Task::perform(
-                    async move { youtube::search(&query).await },
-                    |result| match result {
+                return Task::perform(async move { youtube::search(&query).await }, |result| {
+                    match result {
                         Ok(results) => Message::SearchResultsReceived(results),
                         Err(e) => Message::SearchFailed(e.to_string()),
-                    },
-                );
+                    }
+                });
             }
             Message::SearchResultsReceived(results) => {
                 info!(count = results.len(), "search results received");
@@ -699,14 +700,19 @@ impl Rehear {
             Message::TargetBpmChanged(s) => {
                 self.target_bpm_str = s.clone();
                 // Accept values in [20, 400]; clear on invalid input.
-                self.target_bpm = s.trim().parse::<f64>().ok().filter(|&b| b >= 20.0 && b <= 400.0);
+                self.target_bpm = s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&b| b >= 20.0 && b <= 400.0);
                 self.apply_bpm_ratio();
             }
 
             Message::TapTempo => {
                 let now = Instant::now();
                 // Discard taps older than 3 s (new phrase or user paused).
-                self.tap_times.retain(|t| t.elapsed() < Duration::from_secs(3));
+                self.tap_times
+                    .retain(|t| t.elapsed() < Duration::from_secs(3));
                 self.tap_times.push(now);
 
                 if self.tap_times.len() >= 2 {
@@ -753,7 +759,9 @@ impl Rehear {
                 debug!(ms, "loop delay changed");
                 self.loop_delay_ms = ms;
                 self.engine
-                    .send(EngineCommand::SetLoopDelay(Duration::from_millis(ms as u64)));
+                    .send(EngineCommand::SetLoopDelay(Duration::from_millis(
+                        ms as u64,
+                    )));
             }
             Message::ClearLoop => {
                 self.loop_in = None;
@@ -845,8 +853,7 @@ impl Rehear {
                 // If embedded art arrived with the metadata, use it immediately
                 // (highest priority: embedded > YouTube thumbnail > MusicBrainz).
                 if let Some(ref bytes) = meta.cover_art {
-                    self.cover_art =
-                        Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
+                    self.cover_art = Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
                     self.cover_art_loading = false;
                 }
 
@@ -869,10 +876,7 @@ impl Rehear {
 
                 // Auto-trigger Spotify enrichment when credentials are available.
                 if let Some(creds) = self.spotify_creds.clone() {
-                    let title = meta
-                        .title
-                        .clone()
-                        .or_else(|| self.track_name.clone());
+                    let title = meta.title.clone().or_else(|| self.track_name.clone());
                     if let Some(title) = title {
                         let artist = meta.artist.clone();
                         self.spotify_loading = true;
@@ -905,10 +909,7 @@ impl Rehear {
                         .and_then(|m| m.title.clone())
                         .or_else(|| self.track_name.clone());
                     if let Some(title) = title {
-                        let artist = self
-                            .track_metadata
-                            .as_ref()
-                            .and_then(|m| m.artist.clone());
+                        let artist = self.track_metadata.as_ref().and_then(|m| m.artist.clone());
                         self.spotify_loading = true;
                         return Task::perform(
                             async move {
@@ -960,8 +961,7 @@ impl Rehear {
             Message::CoverArtFetched(bytes) => {
                 self.cover_art_loading = false;
                 if !bytes.is_empty() {
-                    self.cover_art =
-                        Some(iced::widget::image::Handle::from_bytes(bytes));
+                    self.cover_art = Some(iced::widget::image::Handle::from_bytes(bytes));
                 }
             }
 
@@ -990,8 +990,7 @@ impl Rehear {
 
                     return Task::perform(
                         async move {
-                            let (tx, mut rx) =
-                                tokio::sync::mpsc::unbounded_channel::<f32>();
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
                             // Forward progress updates to the shared atomic.
                             let pa = Arc::clone(&progress_atomic);
                             tokio::spawn(async move {
@@ -1044,8 +1043,10 @@ impl Rehear {
                     // Toggling mute exits solo mode.
                     self.stem_solo = None;
                     self.stem_muted[idx] = !self.stem_muted[idx];
-                    self.engine
-                        .send(EngineCommand::SetStemMuted { idx, muted: self.stem_muted[idx] });
+                    self.engine.send(EngineCommand::SetStemMuted {
+                        idx,
+                        muted: self.stem_muted[idx],
+                    });
                 }
             }
 
@@ -1056,7 +1057,10 @@ impl Rehear {
                         self.stem_solo = None;
                         for i in 0..4 {
                             self.stem_muted[i] = false;
-                            self.engine.send(EngineCommand::SetStemMuted { idx: i, muted: false });
+                            self.engine.send(EngineCommand::SetStemMuted {
+                                idx: i,
+                                muted: false,
+                            });
                         }
                     } else {
                         // Solo this stem: mute all others.
@@ -1064,7 +1068,8 @@ impl Rehear {
                         for i in 0..4 {
                             let muted = i != idx;
                             self.stem_muted[i] = muted;
-                            self.engine.send(EngineCommand::SetStemMuted { idx: i, muted });
+                            self.engine
+                                .send(EngineCommand::SetStemMuted { idx: i, muted });
                         }
                     }
                 }
@@ -1077,18 +1082,25 @@ impl Rehear {
                 }
                 // Build a default filename from metadata.
                 let default_name = {
-                    let artist = self.track_metadata.as_ref()
+                    let artist = self
+                        .track_metadata
+                        .as_ref()
                         .and_then(|m| m.artist.as_deref())
                         .unwrap_or("Unknown");
-                    let title = self.track_metadata.as_ref()
+                    let title = self
+                        .track_metadata
+                        .as_ref()
                         .and_then(|m| m.title.as_deref())
                         .or(self.track_name.as_deref())
                         .unwrap_or("track");
-                    let key = self.target_key
+                    let key = self
+                        .target_key
                         .or(self.source_key)
                         .map(|k| k.to_string())
                         .unwrap_or_default();
-                    let bpm = self.target_bpm.or(self.detected_bpm)
+                    let bpm = self
+                        .target_bpm
+                        .or(self.detected_bpm)
                         .map(|b| format!("{:.0}bpm", b))
                         .unwrap_or_default();
                     let suffix = match (key.is_empty(), bpm.is_empty()) {
@@ -1285,7 +1297,10 @@ impl Rehear {
             (Some(a), Some(b)) => {
                 let (start, end) = if a <= b { (a, b) } else { (b, a) };
                 self.engine
-                    .send(EngineCommand::SetLoopRegion(Some(LoopRegion { start, end })));
+                    .send(EngineCommand::SetLoopRegion(Some(LoopRegion {
+                        start,
+                        end,
+                    })));
             }
             _ => self.engine.send(EngineCommand::SetLoopRegion(None)),
         }
@@ -1293,7 +1308,11 @@ impl Rehear {
 
     /// Send current count-in configuration to the engine.
     fn sync_count_in(&self) {
-        let bars = if self.count_in_enabled { self.count_in_bars } else { 0 };
+        let bars = if self.count_in_enabled {
+            self.count_in_bars
+        } else {
+            0
+        };
         let bpm = self.detected_bpm.unwrap_or(0.0);
         self.engine.send(EngineCommand::SetCountIn {
             bars,
@@ -1386,7 +1405,9 @@ impl Rehear {
             .style(theme::text_input_dark)
             .width(Length::Fill);
 
-        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN)).width(20).height(20);
+        let folder_icon = svg(svg::Handle::from_memory(icons::FOLDER_OPEN))
+            .width(20)
+            .height(20);
         let file_pick_btn = button(folder_icon)
             .style(theme::btn)
             .padding([5, 10])
@@ -1395,10 +1416,15 @@ impl Rehear {
         let search_btn = if self.searching {
             button("Searching...").style(theme::btn).padding([5, 10])
         } else {
-            button("Search").style(theme::btn).padding([5, 10]).on_press(Message::SearchSubmit)
+            button("Search")
+                .style(theme::btn)
+                .padding([5, 10])
+                .on_press(Message::SearchSubmit)
         };
 
-        let export_icon = svg(svg::Handle::from_memory(icons::EXPORT)).width(20).height(20);
+        let export_icon = svg(svg::Handle::from_memory(icons::EXPORT))
+            .width(20)
+            .height(20);
         let export_btn: Element<'_, Message> = if self.exporting {
             let pct = (self.export_progress * 100.0) as u8;
             button(text(format!("{pct}%")).size(12))
@@ -1407,7 +1433,11 @@ impl Rehear {
                 .into()
         } else {
             let b = button(export_icon).style(theme::btn).padding([5, 10]);
-            if loaded { b.on_press(Message::ExportTrack).into() } else { b.into() }
+            if loaded {
+                b.on_press(Message::ExportTrack).into()
+            } else {
+                b.into()
+            }
         };
 
         let search_bar = row![search_input, file_pick_btn, search_btn, export_btn].spacing(8);
@@ -1490,8 +1520,12 @@ impl Rehear {
             .transport
             .as_ref()
             .map_or(false, |t| t.state == PlaybackState::Playing);
-        let icon_pause = svg(svg::Handle::from_memory(icons::PAUSE)).width(20).height(20);
-        let icon_play = svg(svg::Handle::from_memory(icons::PLAY)).width(20).height(20);
+        let icon_pause = svg(svg::Handle::from_memory(icons::PAUSE))
+            .width(20)
+            .height(20);
+        let icon_play = svg(svg::Handle::from_memory(icons::PLAY))
+            .width(20)
+            .height(20);
         let play_pause: Element<'_, Message> = if is_playing {
             button(icon_pause)
                 .padding(8)
@@ -1505,12 +1539,18 @@ impl Rehear {
                 .on_press(Message::Play)
                 .into()
         } else {
-            button(svg(svg::Handle::from_memory(icons::PLAY)).width(20).height(20))
-                .padding(8)
-                .style(theme::btn_primary)
-                .into()
+            button(
+                svg(svg::Handle::from_memory(icons::PLAY))
+                    .width(20)
+                    .height(20),
+            )
+            .padding(8)
+            .style(theme::btn_primary)
+            .into()
         };
-        let icon_stop = svg(svg::Handle::from_memory(icons::STOP)).width(20).height(20);
+        let icon_stop = svg(svg::Handle::from_memory(icons::STOP))
+            .width(20)
+            .height(20);
         let stop_btn: Element<'_, Message> = if loaded {
             button(icon_stop)
                 .padding(8)
@@ -1518,10 +1558,14 @@ impl Rehear {
                 .on_press(Message::Stop)
                 .into()
         } else {
-            button(svg(svg::Handle::from_memory(icons::STOP)).width(20).height(20))
-                .padding(8)
-                .style(theme::btn)
-                .into()
+            button(
+                svg(svg::Handle::from_memory(icons::STOP))
+                    .width(20)
+                    .height(20),
+            )
+            .padding(8)
+            .style(theme::btn)
+            .into()
         };
         let transport = container(
             row![stop_btn, play_pause]
@@ -1541,39 +1585,49 @@ impl Rehear {
             format!("{:+} st", self.semitone_shift)
         };
         // Spotify button: show only when credentials are configured and a track is loaded.
-        let spotify_btn: Option<Element<'_, Message>> = if self.spotify_creds.is_some()
-            && self.current_path.is_some()
-        {
-            let label = if self.spotify_loading { "..." } else { "Spotify" };
-            let btn = button(text(label).size(12))
-                .style(theme::btn)
-                .padding([4, 8]);
-            let btn = if self.spotify_loading {
-                btn
+        let spotify_btn: Option<Element<'_, Message>> =
+            if self.spotify_creds.is_some() && self.current_path.is_some() {
+                let label = if self.spotify_loading {
+                    "..."
+                } else {
+                    "Spotify"
+                };
+                let btn = button(text(label).size(12))
+                    .style(theme::btn)
+                    .padding([4, 8]);
+                let btn = if self.spotify_loading {
+                    btn
+                } else {
+                    btn.on_press(Message::SpotifySearch)
+                };
+                Some(btn.into())
             } else {
-                btn.on_press(Message::SpotifySearch)
+                None
             };
-            Some(btn.into())
-        } else {
-            None
-        };
         let source_hint: Option<Element<'_, Message>> = if self.source_key_from_spotify {
             Some(text("via Spotify").size(10).style(theme::text_dim).into())
         } else {
             None
         };
         let mut pitch_header = row![
-            text("PITCH").size(10).style(theme::text_dim).width(Length::Fill),
+            text("PITCH")
+                .size(10)
+                .style(theme::text_dim)
+                .width(Length::Fill),
         ];
         if let Some(btn) = spotify_btn {
             pitch_header = pitch_header.push(btn);
         }
         let mut source_row = row![
             text("Source").size(12).style(theme::text_dim).width(48),
-            pick_list(ALL_KEYS, self.source_key.map(|k| k.root), Message::SetSourceRoot)
-                .style(theme::pick_list_dark)
-                .menu_style(theme::pick_list_menu)
-                .width(58),
+            pick_list(
+                ALL_KEYS,
+                self.source_key.map(|k| k.root),
+                Message::SetSourceRoot
+            )
+            .style(theme::pick_list_dark)
+            .menu_style(theme::pick_list_menu)
+            .width(58),
             pick_list(
                 ALL_SCALES,
                 self.source_key.map(|k| k.scale),
@@ -1593,10 +1647,14 @@ impl Rehear {
                 source_row,
                 row![
                     text("Target").size(12).style(theme::text_dim).width(48),
-                    pick_list(ALL_KEYS, self.target_key.map(|k| k.root), Message::SetTargetRoot)
-                        .style(theme::pick_list_dark)
-                        .menu_style(theme::pick_list_menu)
-                        .width(58),
+                    pick_list(
+                        ALL_KEYS,
+                        self.target_key.map(|k| k.root),
+                        Message::SetTargetRoot
+                    )
+                    .style(theme::pick_list_dark)
+                    .menu_style(theme::pick_list_menu)
+                    .width(58),
                     pick_list(
                         ALL_SCALES,
                         self.target_key.map(|k| k.scale),
@@ -1611,14 +1669,15 @@ impl Rehear {
                 row![
                     text("Fine").size(12).style(theme::text_dim).width(36),
                     slider(-12..=12, self.semitone_shift, {
-                        if loaded { Message::SetSemitoneShift } else { |_| Message::Noop }
+                        if loaded {
+                            Message::SetSemitoneShift
+                        } else {
+                            |_| Message::Noop
+                        }
                     })
-                        .style(theme::slider_accent)
-                        .width(Length::Fill),
-                    text(shift_label)
-                        .font(Font::MONOSPACE)
-                        .size(12)
-                        .width(42),
+                    .style(theme::slider_accent)
+                    .width(Length::Fill),
+                    text(shift_label).font(Font::MONOSPACE).size(12).width(42),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -1654,14 +1713,21 @@ impl Rehear {
         let tempo_panel = container(
             column![
                 row![
-                    text("TEMPO").size(10).style(theme::text_dim).width(Length::Fill),
+                    text("TEMPO")
+                        .size(10)
+                        .style(theme::text_dim)
+                        .width(Length::Fill),
                     text(detected_label)
                         .font(Font::MONOSPACE)
                         .size(13)
                         .width(Length::Shrink),
                     {
                         let b = button("Tap").style(theme::btn).padding([5, 10]);
-                        if loaded { b.on_press(Message::TapTempo) } else { b }
+                        if loaded {
+                            b.on_press(Message::TapTempo)
+                        } else {
+                            b
+                        }
                     },
                 ]
                 .spacing(8)
@@ -1672,7 +1738,11 @@ impl Rehear {
                         let inp = text_input("--", &self.target_bpm_str)
                             .style(theme::text_input_dark)
                             .width(60);
-                        if loaded { inp.on_input(Message::TargetBpmChanged) } else { inp }
+                        if loaded {
+                            inp.on_input(Message::TargetBpmChanged)
+                        } else {
+                            inp
+                        }
                     },
                     text("BPM").size(12).style(theme::text_dim),
                     text(derived_ratio_label)
@@ -1685,11 +1755,15 @@ impl Rehear {
                 currently_row,
                 row![
                     slider(0.25..=2.0, self.tempo_ratio, {
-                        if loaded { Message::SetTempoRatio } else { |_| Message::Noop }
+                        if loaded {
+                            Message::SetTempoRatio
+                        } else {
+                            |_| Message::Noop
+                        }
                     })
-                        .step(0.01)
-                        .style(theme::slider_accent)
-                        .width(Length::Fill),
+                    .step(0.01)
+                    .style(theme::slider_accent)
+                    .width(Length::Fill),
                     text(format!("{tempo_pct}%"))
                         .font(Font::MONOSPACE)
                         .size(12)
@@ -1707,26 +1781,43 @@ impl Rehear {
         // -- Loop panel ------------------------------------------------------
         let loop_in_str = fmt_loop_time(self.loop_in);
         let loop_out_str = fmt_loop_time(self.loop_out);
-        let loop_toggle_style = if self.loop_enabled { theme::btn_active } else { theme::btn };
+        let loop_toggle_style = if self.loop_enabled {
+            theme::btn_active
+        } else {
+            theme::btn
+        };
         let loop_panel = container(
             column![
                 text("LOOP").size(10).style(theme::text_dim),
                 row![
                     {
                         let b = button(if self.loop_enabled { "ON" } else { "OFF" })
-                            .style(loop_toggle_style).padding([5, 10]);
-                        if loaded { b.on_press(Message::ToggleLoop) } else { b }
+                            .style(loop_toggle_style)
+                            .padding([5, 10]);
+                        if loaded {
+                            b.on_press(Message::ToggleLoop)
+                        } else {
+                            b
+                        }
                     },
                     {
                         let b = button("Clear").style(theme::btn).padding([5, 10]);
-                        if loaded { b.on_press(Message::ClearLoop) } else { b }
+                        if loaded {
+                            b.on_press(Message::ClearLoop)
+                        } else {
+                            b
+                        }
                     },
                 ]
                 .spacing(4),
                 row![
                     {
                         let b = button("In").style(theme::btn).padding([5, 10]);
-                        if loaded { b.on_press(Message::SetLoopIn) } else { b }
+                        if loaded {
+                            b.on_press(Message::SetLoopIn)
+                        } else {
+                            b
+                        }
                     },
                     text(loop_in_str)
                         .font(Font::MONOSPACE)
@@ -1739,7 +1830,11 @@ impl Rehear {
                 row![
                     {
                         let b = button("Out").style(theme::btn).padding([5, 10]);
-                        if loaded { b.on_press(Message::SetLoopOut) } else { b }
+                        if loaded {
+                            b.on_press(Message::SetLoopOut)
+                        } else {
+                            b
+                        }
                     },
                     text(loop_out_str)
                         .font(Font::MONOSPACE)
@@ -1752,11 +1847,15 @@ impl Rehear {
                 row![
                     text("Delay").size(12).style(theme::text_dim).width(40),
                     slider(0u32..=5000u32, self.loop_delay_ms, {
-                        if loaded { Message::SetLoopDelay } else { |_| Message::Noop }
+                        if loaded {
+                            Message::SetLoopDelay
+                        } else {
+                            |_| Message::Noop
+                        }
                     })
-                        .step(100u32)
-                        .style(theme::slider_accent)
-                        .width(Length::Fill),
+                    .step(100u32)
+                    .style(theme::slider_accent)
+                    .width(Length::Fill),
                     text(format!("{} ms", self.loop_delay_ms))
                         .font(Font::MONOSPACE)
                         .size(12)
@@ -1772,23 +1871,35 @@ impl Rehear {
         .width(Length::Fill);
 
         // -- Count-in panel --------------------------------------------------
-        let count_toggle_style =
-            if self.count_in_enabled { theme::btn_active } else { theme::btn };
+        let count_toggle_style = if self.count_in_enabled {
+            theme::btn_active
+        } else {
+            theme::btn
+        };
         let count_panel = container(
             column![
                 text("COUNT-IN").size(10).style(theme::text_dim),
                 {
                     let b = button(if self.count_in_enabled { "ON" } else { "OFF" })
-                        .style(count_toggle_style).padding([5, 10]);
-                    if loaded { b.on_press(Message::ToggleCountIn) } else { b }
+                        .style(count_toggle_style)
+                        .padding([5, 10]);
+                    if loaded {
+                        b.on_press(Message::ToggleCountIn)
+                    } else {
+                        b
+                    }
                 },
                 row![
                     text("Bars").size(12).style(theme::text_dim).width(36),
                     slider(1u8..=8u8, self.count_in_bars, {
-                        if loaded { Message::SetCountInBars } else { |_| Message::Noop }
+                        if loaded {
+                            Message::SetCountInBars
+                        } else {
+                            |_| Message::Noop
+                        }
                     })
-                        .style(theme::slider_accent)
-                        .width(Length::Fill),
+                    .style(theme::slider_accent)
+                    .width(Length::Fill),
                     text(format!("{}", self.count_in_bars))
                         .font(Font::MONOSPACE)
                         .size(12)
@@ -1824,17 +1935,26 @@ impl Rehear {
         }
 
         let main: Element<'_, Message> = container(main_col)
-        .style(theme::root)
-        // On macOS the titlebar is transparent and the content view is
-        // full-size, so add extra top padding to clear the traffic-light
-        // buttons (~28 pt tall) while keeping 16 pt on all other sides.
-        .padding({
-            let top = if cfg!(target_os = "macos") { 44.0_f32 } else { 16.0_f32 };
-            iced::Padding { top, right: 16.0, bottom: 16.0, left: 16.0 }
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+            .style(theme::root)
+            // On macOS the titlebar is transparent and the content view is
+            // full-size, so add extra top padding to clear the traffic-light
+            // buttons (~28 pt tall) while keeping 16 pt on all other sides.
+            .padding({
+                let top = if cfg!(target_os = "macos") {
+                    44.0_f32
+                } else {
+                    16.0_f32
+                };
+                iced::Padding {
+                    top,
+                    right: 16.0,
+                    bottom: 16.0,
+                    left: 16.0,
+                }
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
 
         if self.show_help {
             iced::widget::stack([main, self.build_help_overlay()]).into()
@@ -1869,7 +1989,11 @@ impl Rehear {
                 .on_press(Message::StemSwitchToOriginal)
                 .into()
         } else if self.demucs_available && self.current_path.is_some() {
-            let label = if self.stems_paths.is_some() { "Activate" } else { "Separate" };
+            let label = if self.stems_paths.is_some() {
+                "Activate"
+            } else {
+                "Separate"
+            };
             button(text(label).size(12))
                 .style(theme::btn)
                 .padding([4, 8])
@@ -1880,7 +2004,10 @@ impl Rehear {
         };
 
         let mut header = row![
-            text("STEMS").size(10).style(theme::text_dim).width(Length::Fill),
+            text("STEMS")
+                .size(10)
+                .style(theme::text_dim)
+                .width(Length::Fill),
         ];
         header = header.push(action);
 
@@ -1905,7 +2032,11 @@ impl Rehear {
                 let vol = self.stem_volumes[i];
 
                 let mute_style = if muted { theme::btn } else { theme::btn_active };
-                let solo_style = if soloed { theme::btn_active } else { theme::btn };
+                let solo_style = if soloed {
+                    theme::btn_active
+                } else {
+                    theme::btn
+                };
 
                 let mute_btn = button(text(stem.label()).size(12))
                     .style(mute_style)
@@ -1922,14 +2053,14 @@ impl Rehear {
                 row![
                     mute_btn,
                     solo_btn,
-                    slider(0.0..=1.0, vol, move |v| Message::StemVolumeChanged { idx: i, vol: v })
-                        .step(0.01)
-                        .style(theme::slider_accent)
-                        .width(Length::Fill),
-                    text(vol_pct)
-                        .font(Font::MONOSPACE)
-                        .size(12)
-                        .width(38),
+                    slider(0.0..=1.0, vol, move |v| Message::StemVolumeChanged {
+                        idx: i,
+                        vol: v
+                    })
+                    .step(0.01)
+                    .style(theme::slider_accent)
+                    .width(Length::Fill),
+                    text(vol_pct).font(Font::MONOSPACE).size(12).width(38),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center)
@@ -1969,7 +2100,11 @@ impl Rehear {
                 .into();
         }
         if self.searching {
-            return text("Searching...").size(12).style(theme::text_dim).width(Length::Fill).into();
+            return text("Searching...")
+                .size(12)
+                .style(theme::text_dim)
+                .width(Length::Fill)
+                .into();
         }
         if self.search_results.is_empty() {
             return row![].width(Length::Fill).into();
@@ -2019,7 +2154,10 @@ impl Rehear {
         )
         .style(|_theme: &iced::Theme| iced::widget::container::Style {
             border: iced::Border {
-                color: Color { a: 0.25, ..theme::BORDER },
+                color: Color {
+                    a: 0.25,
+                    ..theme::BORDER
+                },
                 width: 0.0,
                 radius: 4.0.into(),
             },
@@ -2092,7 +2230,11 @@ impl Rehear {
     }
 
     fn build_loop_bar(&self) -> Element<'_, Message> {
-        let dur = match self.transport.as_ref().filter(|t| t.duration > Duration::ZERO) {
+        let dur = match self
+            .transport
+            .as_ref()
+            .filter(|t| t.duration > Duration::ZERO)
+        {
             Some(t) => t.duration.as_secs_f64(),
             None => return row![].width(Length::Fill).into(),
         };
@@ -2127,11 +2269,7 @@ impl Rehear {
         .width(Length::Fill);
 
         // Indent the bar by the fixed width of the position text column (140 px).
-        row![
-            container(text("")).width(Length::Fixed(148.0)),
-            bar,
-        ]
-        .into()
+        row![container(text("")).width(Length::Fixed(148.0)), bar,].into()
     }
 }
 
@@ -2163,7 +2301,12 @@ fn fmt_loop_time(t: Option<Duration>) -> String {
 /// Format a duration as `M:SS.cc` for the waveform hover tooltip.
 fn fmt_duration_ms(d: Duration) -> String {
     let ms = d.as_millis();
-    format!("{}:{:02}.{:02}", ms / 60000, (ms % 60000) / 1000, (ms % 1000) / 10)
+    format!(
+        "{}:{:02}.{:02}",
+        ms / 60000,
+        (ms % 60000) / 1000,
+        (ms % 1000) / 10
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2221,7 +2364,9 @@ fn looks_like_local_file(s: &str) -> bool {
     }
     const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"];
     let lower = s.to_lowercase();
-    AUDIO_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+    AUDIO_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
 /// Resolve a path string, expanding a leading `~` to the home directory.

@@ -74,10 +74,7 @@ pub fn detect_bpm(samples: &[f32], channels: usize, sample_rate: u32) -> Option<
     }
 
     // 3. Onset strength: half-wave-rectified first-order difference.
-    let onset: Vec<f64> = energy
-        .windows(2)
-        .map(|w| (w[1] - w[0]).max(0.0))
-        .collect();
+    let onset: Vec<f64> = energy.windows(2).map(|w| (w[1] - w[0]).max(0.0)).collect();
 
     // 4. Smooth with a 3-frame moving average.
     let n = onset.len();
@@ -171,8 +168,7 @@ mod tests {
         let n = (dur_secs * sample_rate as f64) as usize;
         (0..n)
             .map(|i| {
-                (2.0 * std::f64::consts::PI * freq_hz * i as f64 / sample_rate as f64).sin()
-                    as f32
+                (2.0 * std::f64::consts::PI * freq_hz * i as f64 / sample_rate as f64).sin() as f32
             })
             .collect()
     }
@@ -200,20 +196,14 @@ mod tests {
         let samples = click_track(120.0, 10.0, 44100);
         let bpm = detect_bpm(&samples, 1, 44100).expect("should detect BPM");
         // Allow ±5 BPM tolerance -- autocorrelation resolution is coarse.
-        assert!(
-            (bpm - 120.0).abs() < 5.0,
-            "expected ~120 BPM, got {bpm}"
-        );
+        assert!((bpm - 120.0).abs() < 5.0, "expected ~120 BPM, got {bpm}");
     }
 
     #[test]
     fn detects_90_bpm_click_track() {
         let samples = click_track(90.0, 12.0, 44100);
         let bpm = detect_bpm(&samples, 1, 44100).expect("should detect BPM");
-        assert!(
-            (bpm - 90.0).abs() < 5.0,
-            "expected ~90 BPM, got {bpm}"
-        );
+        assert!((bpm - 90.0).abs() < 5.0, "expected ~90 BPM, got {bpm}");
     }
 
     #[test]

@@ -59,7 +59,12 @@ pub enum EngineCommand {
     /// Silence gap inserted at the loop boundary.
     SetLoopDelay(Duration),
     /// Count-in click configuration.
-    SetCountIn { bars: u8, on_loop: bool, bpm: f64, beats_per_bar: u8 },
+    SetCountIn {
+        bars: u8,
+        on_loop: bool,
+        bpm: f64,
+        beats_per_bar: u8,
+    },
 
     // -- Stem mixing --------------------------------------------------------
     /// Decode four stem wav files and switch to stem mixing mode.
@@ -71,9 +76,15 @@ pub enum EngineCommand {
         other: PathBuf,
     },
     /// Per-stem volume (0.0 - 1.0). `idx`: 0=Vocals 1=Drums 2=Bass 3=Other.
-    SetStemVolume { idx: usize, vol: f32 },
+    SetStemVolume {
+        idx: usize,
+        vol: f32,
+    },
     /// Mute or unmute a stem.
-    SetStemMuted { idx: usize, muted: bool },
+    SetStemMuted {
+        idx: usize,
+        muted: bool,
+    },
     /// Switch back to single-track playback (re-creates output from cached decode).
     SwitchToOriginal,
 }

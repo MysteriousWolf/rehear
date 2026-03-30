@@ -4,8 +4,18 @@ use tracing::instrument;
 
 /// All chromatic pitch classes in ascending order, for use in UI pick lists.
 pub const ALL_KEYS: &[Key] = &[
-    Key::C, Key::Cs, Key::D, Key::Ds, Key::E, Key::F,
-    Key::Fs, Key::G, Key::Gs, Key::A, Key::As, Key::B,
+    Key::C,
+    Key::Cs,
+    Key::D,
+    Key::Ds,
+    Key::E,
+    Key::F,
+    Key::Fs,
+    Key::G,
+    Key::Gs,
+    Key::A,
+    Key::As,
+    Key::B,
 ];
 
 /// Both scale qualities, for use in UI pick lists.
@@ -71,9 +81,18 @@ impl MusicalKey {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
-            Key::C => "C",   Key::Cs => "C#",  Key::D => "D",   Key::Ds => "D#",
-            Key::E => "E",   Key::F => "F",    Key::Fs => "F#",  Key::G => "G",
-            Key::Gs => "G#", Key::A => "A",    Key::As => "A#",  Key::B => "B",
+            Key::C => "C",
+            Key::Cs => "C#",
+            Key::D => "D",
+            Key::Ds => "D#",
+            Key::E => "E",
+            Key::F => "F",
+            Key::Fs => "F#",
+            Key::G => "G",
+            Key::Gs => "G#",
+            Key::A => "A",
+            Key::As => "A#",
+            Key::B => "B",
         };
         f.write_str(s)
     }

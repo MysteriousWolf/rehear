@@ -182,7 +182,11 @@ fn spotify_key(pitch_class: i32, mode: i32) -> Option<MusicalKey> {
         11 => Key::B,
         _ => return None,
     };
-    let scale = if mode == 1 { Scale::Major } else { Scale::Minor };
+    let scale = if mode == 1 {
+        Scale::Major
+    } else {
+        Scale::Minor
+    };
     Some(MusicalKey::new(root, scale))
 }
 

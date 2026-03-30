@@ -34,9 +34,7 @@ pub struct TrackMetadata {
 pub fn read_local_metadata(path: &Path) -> TrackMetadata {
     let mut meta = TrackMetadata::default();
 
-    let tagged = match Probe::open(path)
-        .and_then(|p| p.options(ParseOptions::new()).read())
-    {
+    let tagged = match Probe::open(path).and_then(|p| p.options(ParseOptions::new()).read()) {
         Ok(f) => f,
         Err(e) => {
             warn!(err = %e, path = %path.display(), "lofty: failed to read tags");
@@ -108,10 +106,7 @@ struct MbSearchResult {
 /// Fetch cover art bytes from the Cover Art Archive for a given MusicBrainz
 /// release ID. Returns `None` if the release has no art or the request fails.
 async fn fetch_caa_art(release_id: &str, client: &reqwest::Client) -> Option<Vec<u8>> {
-    let url = format!(
-        "https://coverartarchive.org/release/{}/front",
-        release_id
-    );
+    let url = format!("https://coverartarchive.org/release/{}/front", release_id);
     debug!(%url, "fetching cover art");
     let resp = client
         .get(&url)
@@ -126,11 +121,7 @@ async fn fetch_caa_art(release_id: &str, client: &reqwest::Client) -> Option<Vec
 }
 
 /// Search MusicBrainz for a recording and return the first release ID found.
-async fn search_musicbrainz(
-    artist: &str,
-    title: &str,
-    client: &reqwest::Client,
-) -> Option<String> {
+async fn search_musicbrainz(artist: &str, title: &str, client: &reqwest::Client) -> Option<String> {
     let query = format!("recording:\"{}\" AND artist:\"{}\"", title, artist);
     let url = "https://musicbrainz.org/ws/2/recording";
     debug!(%query, "MusicBrainz search");
@@ -175,10 +166,7 @@ pub async fn fetch_musicbrainz_art(artist: &str, title: &str) -> Option<Vec<u8>>
 pub async fn fetch_youtube_thumbnail(video_id: &str) -> Option<Vec<u8>> {
     let client = reqwest::Client::new();
     for quality in &["maxresdefault", "hqdefault"] {
-        let url = format!(
-            "https://i.ytimg.com/vi/{}/{}.jpg",
-            video_id, quality
-        );
+        let url = format!("https://i.ytimg.com/vi/{}/{}.jpg", video_id, quality);
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status().is_success() {
                 if let Ok(bytes) = resp.bytes().await {

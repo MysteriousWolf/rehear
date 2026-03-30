@@ -6,7 +6,7 @@ use tracing::{debug, error, info, warn};
 
 use std::sync::Arc;
 
-use crate::audio::decoder::{decode_file, DecodedAudio};
+use crate::audio::decoder::{DecodedAudio, decode_file};
 use crate::audio::output::AudioOutput;
 use crate::dsp::click::generate_clicks;
 use crate::dsp::stretch::semitones_to_ratio;
@@ -162,7 +162,10 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
             // Check whether the playback position has reached the loop end.
             // Only fire once per boundary (loop_wait_until guards re-entry).
             if let (Some(region), Some(ao)) = (loop_region, &output) {
-                if loop_wait_until.is_none() && !count_in_pending_play && ao.position() >= region.end {
+                if loop_wait_until.is_none()
+                    && !count_in_pending_play
+                    && ao.position() >= region.end
+                {
                     info!(
                         pos_secs = ao.position().as_secs_f64(),
                         end_secs = region.end.as_secs_f64(),
@@ -181,9 +184,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                 if Instant::now() >= until {
                     loop_wait_until = None;
                     if count_in_on_loop && count_in_bars > 0 && count_in_bpm > 0.0 {
-                        count_in_output = start_count_in(
-                            count_in_bpm, count_in_bars, count_in_beats_per_bar,
-                        );
+                        count_in_output =
+                            start_count_in(count_in_bpm, count_in_bars, count_in_beats_per_bar);
                         if count_in_output.is_some() {
                             count_in_pending_play = true;
                             info!("count-in started for loop restart");
@@ -232,7 +234,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
             let _ = status_tx.send(status);
 
             // Log position roughly once per second.
-            if state == PlaybackState::Playing && last_status_log.elapsed() >= Duration::from_secs(1)
+            if state == PlaybackState::Playing
+                && last_status_log.elapsed() >= Duration::from_secs(1)
             {
                 debug!(
                     position_secs = ao.position().as_secs_f64(),
@@ -288,9 +291,7 @@ fn handle_command(
                             ao.set_time_ratio(*tempo_ratio);
                             info!(
                                 duration_secs = audio.duration.as_secs_f64(),
-                                pitch_shift,
-                                tempo_ratio,
-                                "track loaded"
+                                pitch_shift, tempo_ratio, "track loaded"
                             );
                             let one_shot = TransportStatus {
                                 state: PlaybackState::Stopped,
@@ -318,12 +319,15 @@ fn handle_command(
             Some(_) => {
                 *state = PlaybackState::Playing;
                 if *count_in_bars > 0 && *count_in_bpm > 0.0 {
-                    *count_in_output = start_count_in(
-                        *count_in_bpm, *count_in_bars, *count_in_beats_per_bar,
-                    );
+                    *count_in_output =
+                        start_count_in(*count_in_bpm, *count_in_bars, *count_in_beats_per_bar);
                     if count_in_output.is_some() {
                         *count_in_pending_play = true;
-                        info!(bars = *count_in_bars, bpm = *count_in_bpm, "count-in started");
+                        info!(
+                            bars = *count_in_bars,
+                            bpm = *count_in_bpm,
+                            "count-in started"
+                        );
                     } else {
                         output.as_ref().unwrap().play();
                         info!("playback started");
@@ -389,7 +393,10 @@ fn handle_command(
                 Some(r) => {
                     let region_ms = (r.end - r.start).as_millis();
                     if region_ms < 100 {
-                        warn!(region_ms, "loop region is very short (< 100 ms); expect imprecision");
+                        warn!(
+                            region_ms,
+                            "loop region is very short (< 100 ms); expect imprecision"
+                        );
                     }
                     info!(
                         start_secs = r.start.as_secs_f64(),
@@ -406,7 +413,12 @@ fn handle_command(
             *loop_delay = delay;
         }
 
-        EngineCommand::SetCountIn { bars, on_loop, bpm, beats_per_bar } => {
+        EngineCommand::SetCountIn {
+            bars,
+            on_loop,
+            bpm,
+            beats_per_bar,
+        } => {
             *count_in_bars = bars;
             *count_in_on_loop = on_loop;
             *count_in_bpm = bpm;
@@ -415,8 +427,12 @@ fn handle_command(
         }
 
         // -- Stem commands --------------------------------------------------
-
-        EngineCommand::LoadStems { vocals, drums, bass, other } => {
+        EngineCommand::LoadStems {
+            vocals,
+            drums,
+            bass,
+            other,
+        } => {
             let current_pos = output.as_ref().map(|ao| ao.position());
             let current_playing = *state == PlaybackState::Playing;
 

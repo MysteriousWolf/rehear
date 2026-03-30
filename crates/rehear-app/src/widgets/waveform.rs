@@ -19,28 +19,78 @@ use std::time::Duration;
 
 use iced::keyboard;
 use iced::mouse;
-use iced::widget::canvas::{Cache, Frame, Geometry, Path, Program, Stroke};
 use iced::widget::Action;
+use iced::widget::canvas::{Cache, Frame, Geometry, Path, Program, Stroke};
 use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
 
 // ---------------------------------------------------------------------------
 // Colours
 // ---------------------------------------------------------------------------
 
-const BG: Color = Color { r: 0.102, g: 0.102, b: 0.180, a: 1.0 };
-const WAVE: Color = Color { r: 0.227, g: 0.227, b: 0.361, a: 1.0 };
-const WAVE_LOOP: Color = Color { r: 0.306, g: 0.800, b: 0.639, a: 0.9 };
-const MARKER: Color = Color { r: 0.914, g: 0.271, b: 0.376, a: 1.0 };
-const CURSOR: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.90 };
-const HOVER: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.18 };
+const BG: Color = Color {
+    r: 0.102,
+    g: 0.102,
+    b: 0.180,
+    a: 1.0,
+};
+const WAVE: Color = Color {
+    r: 0.227,
+    g: 0.227,
+    b: 0.361,
+    a: 1.0,
+};
+const WAVE_LOOP: Color = Color {
+    r: 0.306,
+    g: 0.800,
+    b: 0.639,
+    a: 0.9,
+};
+const MARKER: Color = Color {
+    r: 0.914,
+    g: 0.271,
+    b: 0.376,
+    a: 1.0,
+};
+const CURSOR: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.90,
+};
+const HOVER: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.18,
+};
 /// Overview: visible-window highlight fill.
-const VIEWPORT_FILL: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.06 };
+const VIEWPORT_FILL: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.06,
+};
 /// Overview: visible-window highlight border.
-const VIEWPORT_BORDER: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.28 };
+const VIEWPORT_BORDER: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.28,
+};
 /// Beat grid subdivision line.
-const BEAT_LINE: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.07 };
+const BEAT_LINE: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.07,
+};
 /// Bar (every 4th beat) line.
-const BAR_LINE: Color = Color { r: 1.00, g: 1.00, b: 1.00, a: 0.20 };
+const BAR_LINE: Color = Color {
+    r: 1.00,
+    g: 1.00,
+    b: 1.00,
+    a: 0.20,
+};
 
 const DETAIL_HEIGHT: f32 = 96.0;
 const OVERVIEW_HEIGHT: f32 = 24.0;
@@ -226,37 +276,63 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
         }
 
         // Layer 0: static waveform + beat grid + loop markers (cached).
-        let waveform = state.waveform_cache.borrow_mut().draw(renderer, size, |frame| {
-            draw_background(frame, size);
-            if let Some(ref peaks) = self.peaks {
-                draw_bars_zoomed(
-                    frame, size, peaks,
-                    self.loop_in, self.loop_out, self.duration,
-                    self.zoom, self.offset_norm,
+        let waveform = state
+            .waveform_cache
+            .borrow_mut()
+            .draw(renderer, size, |frame| {
+                draw_background(frame, size);
+                if let Some(ref peaks) = self.peaks {
+                    draw_bars_zoomed(
+                        frame,
+                        size,
+                        peaks,
+                        self.loop_in,
+                        self.loop_out,
+                        self.duration,
+                        self.zoom,
+                        self.offset_norm,
+                    );
+                } else {
+                    draw_empty(frame, size);
+                }
+                draw_beat_grid(
+                    frame,
+                    size,
+                    self.bpm,
+                    self.tempo_ratio,
+                    self.duration,
+                    self.zoom,
+                    self.offset_norm,
                 );
-            } else {
-                draw_empty(frame, size);
-            }
-            draw_beat_grid(
-                frame, size,
-                self.bpm, self.tempo_ratio, self.duration,
-                self.zoom, self.offset_norm,
-            );
-            draw_loop_markers_zoomed(
-                frame, size,
-                self.loop_in, self.loop_out, self.duration,
-                self.zoom, self.offset_norm,
-            );
-        });
+                draw_loop_markers_zoomed(
+                    frame,
+                    size,
+                    self.loop_in,
+                    self.loop_out,
+                    self.duration,
+                    self.zoom,
+                    self.offset_norm,
+                );
+            });
 
         // Layer 1: dynamic cursor + hover (never cached).
         let mut overlay = Frame::new(renderer, size);
-        draw_cursor_zoomed(&mut overlay, size, self.position, self.duration, self.zoom, self.offset_norm);
+        draw_cursor_zoomed(
+            &mut overlay,
+            size,
+            self.position,
+            self.duration,
+            self.zoom,
+            self.offset_norm,
+        );
 
         let hover = cursor.position_in(bounds).map(|p| p.x / size.width);
         if let Some(norm) = hover {
             let x = norm.clamp(0.0, 1.0) * size.width;
-            overlay.stroke(&vline(x, size.height), Stroke::default().with_color(HOVER).with_width(1.0));
+            overlay.stroke(
+                &vline(x, size.height),
+                Stroke::default().with_color(HOVER).with_width(1.0),
+            );
         }
 
         vec![waveform, overlay.into_geometry()]
@@ -285,9 +361,8 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                         return Some(Action::publish((self.on_loop_out)(track_norm)));
                     } else {
                         state.is_scrubbing = true;
-                        let pos_dur = Duration::from_secs_f64(
-                            track_norm * self.duration.as_secs_f64(),
-                        );
+                        let pos_dur =
+                            Duration::from_secs_f64(track_norm * self.duration.as_secs_f64());
                         return Some(Action::publish((self.on_scrub_start)(pos_dur)));
                     }
                 }
@@ -305,13 +380,16 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                 let rel_x = if let Some(pos) = cursor.position_in(bounds) {
                     Some(pos.x)
                 } else {
-                    cursor.position().map(|p| (p.x - bounds.x).clamp(0.0, bounds.width))
+                    cursor
+                        .position()
+                        .map(|p| (p.x - bounds.x).clamp(0.0, bounds.width))
                 };
 
                 if state.is_scrubbing {
                     if let Some(x) = rel_x {
                         let viewport_norm = (x / bounds.width).clamp(0.0, 1.0) as f64;
-                        let track_norm = (self.offset_norm + viewport_norm / self.zoom).clamp(0.0, 1.0);
+                        let track_norm =
+                            (self.offset_norm + viewport_norm / self.zoom).clamp(0.0, 1.0);
                         let dur = Duration::from_secs_f64(track_norm * self.duration.as_secs_f64());
                         return Some(Action::publish((self.on_scrub_move)(dur)));
                     }
@@ -380,7 +458,9 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                 let new_offset = (cursor_track_norm - cursor_vp_norm / new_zoom)
                     .clamp(0.0, (1.0 - 1.0 / new_zoom).max(0.0));
 
-                return Some(Action::publish((self.on_view_changed)(new_zoom, new_offset)));
+                return Some(Action::publish((self.on_view_changed)(
+                    new_zoom, new_offset,
+                )));
             }
 
             _ => {}
@@ -481,14 +561,24 @@ impl<M: Clone + 'static> Program<M> for OverviewProgram<M> {
         }
 
         // Layer 0: static peaks + loop region (cached).
-        let waveform = state.waveform_cache.borrow_mut().draw(renderer, size, |frame| {
-            draw_background(frame, size);
-            if let Some(ref peaks) = self.peaks {
-                draw_bars(frame, size, peaks, self.loop_in, self.loop_out, self.duration);
-            } else {
-                draw_empty(frame, size);
-            }
-        });
+        let waveform = state
+            .waveform_cache
+            .borrow_mut()
+            .draw(renderer, size, |frame| {
+                draw_background(frame, size);
+                if let Some(ref peaks) = self.peaks {
+                    draw_bars(
+                        frame,
+                        size,
+                        peaks,
+                        self.loop_in,
+                        self.loop_out,
+                        self.duration,
+                    );
+                } else {
+                    draw_empty(frame, size);
+                }
+            });
 
         // Layer 1: dynamic viewport indicator + cursor (not cached).
         let mut overlay = Frame::new(renderer, size);
@@ -497,13 +587,19 @@ impl<M: Clone + 'static> Program<M> for OverviewProgram<M> {
         if self.zoom > 1.0 + 1e-6 {
             let vp_x = self.offset_norm as f32 * size.width;
             let vp_w = (size.width / self.zoom as f32).max(2.0);
-            overlay.fill_rectangle(Point::new(vp_x, 0.0), Size::new(vp_w, size.height), VIEWPORT_FILL);
+            overlay.fill_rectangle(
+                Point::new(vp_x, 0.0),
+                Size::new(vp_w, size.height),
+                VIEWPORT_FILL,
+            );
             let border_path = Path::new(|b| {
                 b.rectangle(Point::new(vp_x, 0.0), Size::new(vp_w, size.height));
             });
             overlay.stroke(
                 &border_path,
-                Stroke::default().with_color(VIEWPORT_BORDER).with_width(1.0),
+                Stroke::default()
+                    .with_color(VIEWPORT_BORDER)
+                    .with_width(1.0),
             );
         }
 
@@ -556,7 +652,12 @@ fn draw_empty(frame: &mut Frame, size: Size) {
         b.move_to(Point::new(0.0, cy));
         b.line_to(Point::new(size.width, cy));
     });
-    frame.stroke(&path, Stroke::default().with_color(Color { a: 0.25, ..WAVE }).with_width(1.0));
+    frame.stroke(
+        &path,
+        Stroke::default()
+            .with_color(Color { a: 0.25, ..WAVE })
+            .with_width(1.0),
+    );
 }
 
 fn draw_bars(
@@ -585,9 +686,11 @@ fn draw_bars(
         let p1 = ((col + 1) * n_peaks / n_cols).min(n_peaks);
         let slice = &peaks[p0..p1.max(p0 + 1)];
 
-        let (mn, mx) = slice.iter().fold((f32::MAX, f32::MIN), |(mn, mx), &(lo, hi)| {
-            (mn.min(lo), mx.max(hi))
-        });
+        let (mn, mx) = slice
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(mn, mx), &(lo, hi)| {
+                (mn.min(lo), mx.max(hi))
+            });
         let mn = mn.clamp(-1.0, 1.0);
         let mx = mx.clamp(-1.0, 1.0);
 
@@ -644,16 +747,18 @@ fn draw_bars_zoomed(
     for col in 0..n_cols {
         let vp_norm = col as f64 / w as f64;
         let track_norm = (offset_norm + vp_norm / zoom).clamp(0.0, 1.0) as f32;
-        let next_track_norm = (offset_norm + (col + 1) as f64 / w as f64 / zoom).clamp(0.0, 1.0) as f32;
+        let next_track_norm =
+            (offset_norm + (col + 1) as f64 / w as f64 / zoom).clamp(0.0, 1.0) as f32;
 
         let p0 = ((track_norm as f64 * n_peaks as f64) as usize).min(n_peaks - 1);
-        let p1 = ((next_track_norm as f64 * n_peaks as f64).ceil() as usize)
-            .clamp(p0 + 1, n_peaks);
+        let p1 = ((next_track_norm as f64 * n_peaks as f64).ceil() as usize).clamp(p0 + 1, n_peaks);
         let slice = &peaks[p0..p1];
 
-        let (mn, mx) = slice.iter().fold((f32::MAX, f32::MIN), |(mn, mx), &(lo, hi)| {
-            (mn.min(lo), mx.max(hi))
-        });
+        let (mn, mx) = slice
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(mn, mx), &(lo, hi)| {
+                (mn.min(lo), mx.max(hi))
+            });
         let mn = mn.clamp(-1.0, 1.0);
         let mx = mx.clamp(-1.0, 1.0);
 
@@ -715,8 +820,15 @@ fn draw_beat_grid(
         let x = (vp_norm * size.width as f64) as f32;
 
         let is_bar = beat_idx % 4 == 0;
-        let (color, width) = if is_bar { (BAR_LINE, 1.0) } else { (BEAT_LINE, 1.0) };
-        frame.stroke(&vline(x, size.height), Stroke::default().with_color(color).with_width(width));
+        let (color, width) = if is_bar {
+            (BAR_LINE, 1.0)
+        } else {
+            (BEAT_LINE, 1.0)
+        };
+        frame.stroke(
+            &vline(x, size.height),
+            Stroke::default().with_color(color).with_width(width),
+        );
     }
 }
 
@@ -739,7 +851,10 @@ fn draw_loop_markers_zoomed(
         let vp_norm = (track_norm - offset_norm) * zoom;
         if (0.0..=1.0).contains(&vp_norm) {
             let x = (vp_norm * size.width as f64) as f32;
-            frame.stroke(&vline(x, size.height), Stroke::default().with_color(MARKER).with_width(2.0));
+            frame.stroke(
+                &vline(x, size.height),
+                Stroke::default().with_color(MARKER).with_width(2.0),
+            );
         }
     }
 }

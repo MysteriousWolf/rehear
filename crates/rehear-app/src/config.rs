@@ -42,7 +42,12 @@ pub fn config_file_path() -> Option<PathBuf> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .ok()?;
-    Some(PathBuf::from(home).join(".config").join("rehear").join("config.toml"))
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("rehear")
+            .join("config.toml"),
+    )
 }
 
 /// Load Spotify credentials, trying in order:
@@ -53,10 +58,17 @@ pub fn config_file_path() -> Option<PathBuf> {
 /// silently skipped in that case.
 pub fn load_spotify_credentials() -> Option<SpotifyCredentials> {
     // Env vars take precedence so developers can override without touching the file.
-    let env_id = std::env::var("SPOTIFY_CLIENT_ID").ok().filter(|s| !s.is_empty());
-    let env_secret = std::env::var("SPOTIFY_CLIENT_SECRET").ok().filter(|s| !s.is_empty());
+    let env_id = std::env::var("SPOTIFY_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let env_secret = std::env::var("SPOTIFY_CLIENT_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
     if let (Some(client_id), Some(client_secret)) = (env_id, env_secret) {
-        return Some(SpotifyCredentials { client_id, client_secret });
+        return Some(SpotifyCredentials {
+            client_id,
+            client_secret,
+        });
     }
 
     // Fall back to config file.
@@ -66,5 +78,8 @@ pub fn load_spotify_credentials() -> Option<SpotifyCredentials> {
 
     let id = config.spotify.client_id.filter(|s| !s.is_empty())?;
     let secret = config.spotify.client_secret.filter(|s| !s.is_empty())?;
-    Some(SpotifyCredentials { client_id: id, client_secret: secret })
+    Some(SpotifyCredentials {
+        client_id: id,
+        client_secret: secret,
+    })
 }

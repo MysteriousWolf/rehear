@@ -4,17 +4,17 @@
 //! constraints, so we pump it as fast as the CPU allows.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use thiserror::Error;
 use tracing::info;
 
-use crate::audio::decoder::{decode_file, DecodeError};
+use crate::audio::decoder::{DecodeError, decode_file};
 use crate::dsp::click::generate_clicks;
 use crate::dsp::stems::StemPaths;
-use crate::dsp::stretch::{semitones_to_ratio, PitchTempoProcessor, MAX_BLOCK};
+use crate::dsp::stretch::{MAX_BLOCK, PitchTempoProcessor, semitones_to_ratio};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -154,8 +154,7 @@ fn export_blocking(
         } else {
             let seg_frames = end_frame - start_frame;
             let reps = config.loop_repetitions.max(1) as usize;
-            let delay_frames =
-                (config.loop_delay_ms as u64 * sample_rate as u64 / 1000) as usize;
+            let delay_frames = (config.loop_delay_ms as u64 * sample_rate as u64 / 1000) as usize;
             let total_input_frames = seg_frames * reps;
 
             let mut rb = make_rb(config, sample_rate, channels);
@@ -322,9 +321,7 @@ fn process_segment(
 ///
 /// Unmuted stems are summed with their per-stem volume. If all stems are
 /// muted, the result is silence.
-fn decode_and_mix_stems(
-    mix: &StemMixConfig,
-) -> Result<(Vec<f32>, u32, usize), ExportError> {
+fn decode_and_mix_stems(mix: &StemMixConfig) -> Result<(Vec<f32>, u32, usize), ExportError> {
     let paths = mix.paths.as_array();
     let mut mixed: Option<(Vec<f32>, u32, usize)> = None;
 

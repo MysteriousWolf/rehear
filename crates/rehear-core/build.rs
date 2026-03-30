@@ -11,7 +11,10 @@ fn main() {
         unsafe { std::env::set_var("PKG_CONFIG_PATH", path) };
     }
 
-    match pkg_config::Config::new().atleast_version("3.0").probe("rubberband") {
+    match pkg_config::Config::new()
+        .atleast_version("3.0")
+        .probe("rubberband")
+    {
         Ok(_) => {
             // pkg-config emitted all necessary cargo: directives.
         }

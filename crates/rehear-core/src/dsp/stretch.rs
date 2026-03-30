@@ -90,12 +90,9 @@ unsafe impl Send for PitchTempoProcessor {}
 
 impl PitchTempoProcessor {
     pub fn new(sample_rate: u32, channels: usize) -> Self {
-        let options =
-            OPT_PROCESS_REALTIME | OPT_THREADING_NEVER | OPT_PITCH_HIGH_CONSISTENCY;
+        let options = OPT_PROCESS_REALTIME | OPT_THREADING_NEVER | OPT_PITCH_HIGH_CONSISTENCY;
 
-        let state = unsafe {
-            rubberband_new(sample_rate, channels as c_uint, options, 1.0, 1.0)
-        };
+        let state = unsafe { rubberband_new(sample_rate, channels as c_uint, options, 1.0, 1.0) };
         assert!(!state.is_null(), "rubberband_new returned null");
 
         debug!(sample_rate, channels, "rubberband stretcher created");
@@ -103,7 +100,12 @@ impl PitchTempoProcessor {
         let in_bufs = vec![vec![0.0f32; MAX_BLOCK]; channels];
         let out_bufs = vec![vec![0.0f32; MAX_BLOCK]; channels];
 
-        Self { state, channels, in_bufs, out_bufs }
+        Self {
+            state,
+            channels,
+            in_bufs,
+            out_bufs,
+        }
     }
 
     /// Reset internal state (call after a seek or stop).
@@ -135,8 +137,7 @@ impl PitchTempoProcessor {
     /// Feed `frames` input frames from `self.in_bufs` (per-channel layout).
     /// The caller must fill `self.in_bufs[ch][0..frames]` before calling.
     pub fn process(&mut self, frames: usize, is_final: bool) {
-        let ptrs: Vec<*const f32> =
-            self.in_bufs.iter().map(|v| v.as_ptr()).collect();
+        let ptrs: Vec<*const f32> = self.in_bufs.iter().map(|v| v.as_ptr()).collect();
         unsafe {
             rubberband_process(
                 self.state,
@@ -156,11 +157,8 @@ impl PitchTempoProcessor {
     /// Retrieve up to `frames` output frames into `self.out_bufs`.
     /// Returns the number actually retrieved.
     pub fn retrieve(&mut self, frames: usize) -> usize {
-        let ptrs: Vec<*mut f32> =
-            self.out_bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        unsafe {
-            rubberband_retrieve(self.state, ptrs.as_ptr(), frames as c_uint) as usize
-        }
+        let ptrs: Vec<*mut f32> = self.out_bufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        unsafe { rubberband_retrieve(self.state, ptrs.as_ptr(), frames as c_uint) as usize }
     }
 
     /// Pre-fill the stretcher with `preferred_start_pad()` frames of silence
