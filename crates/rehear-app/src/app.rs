@@ -86,6 +86,14 @@ pub struct Rehear {
     peaks: Option<Arc<Vec<(f32, f32)>>>,
     /// Time under the hover cursor; displayed below the waveform.
     waveform_hover: Option<Duration>,
+    /// Zoom factor for the detail waveform (1.0 = full song visible).
+    waveform_zoom: f64,
+    /// Normalised start offset of the detail view window [0.0, 1.0).
+    waveform_offset: f64,
+    /// True while the user is dragging to scrub.
+    scrubbing: bool,
+    /// Transport state before scrub started -- used to decide whether to resume.
+    was_playing_before_scrub: bool,
 
     // Metadata / album art
     track_metadata: Option<TrackMetadata>,
@@ -192,14 +200,22 @@ pub enum Message {
     SetCountInBars(u8),
 
     // Waveform widget
-    /// Seek to normalised [0,1] position from waveform click.
+    /// Seek to normalised [0,1] position (from overview click).
     WaveformSeek(f64),
-    /// Shift+click on waveform sets loop-in.
+    /// Shift+click on waveform sets loop-in (normalised track position).
     WaveformSetLoopIn(f64),
-    /// Alt+click on waveform sets loop-out.
+    /// Alt+click on waveform sets loop-out (normalised track position).
     WaveformSetLoopOut(f64),
     /// Hover time (None = cursor left).
     WaveformHover(Option<Duration>),
+    /// Zoom/pan changed by scroll wheel: (zoom, offset_norm).
+    WaveformViewChanged(f64, f64),
+    /// Scrub started -- carries the initial seek position. Pauses playback.
+    ScrubStart(Duration),
+    /// Scrub moved to a new position.
+    ScrubMove(Duration),
+    /// Scrub released -- resumes playback if it was playing before.
+    ScrubEnd,
 
     // Metadata
     MetadataLoaded(TrackMetadata),
@@ -297,6 +313,10 @@ impl Rehear {
             transport: None,
             peaks: None,
             waveform_hover: None,
+            waveform_zoom: 1.0,
+            waveform_offset: 0.0,
+            scrubbing: false,
+            was_playing_before_scrub: false,
             track_metadata: None,
             cover_art: None,
             show_help: false,
@@ -374,6 +394,8 @@ impl Rehear {
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
                 self.peaks = None;
+                self.waveform_zoom = 1.0;
+                self.waveform_offset = 0.0;
                 self.waveform_hover = None;
                 self.track_metadata = None;
                 self.cover_art = None;
@@ -465,6 +487,17 @@ impl Rehear {
                 if self.exporting {
                     if let Some(ref atomic) = self.export_progress_atomic {
                         self.export_progress = f32::from_bits(atomic.load(Ordering::Relaxed));
+                    }
+                }
+
+                // Auto-scroll the detail waveform to keep the cursor visible
+                // when zoomed in and not currently scrubbing.
+                if !self.scrubbing && self.waveform_zoom > 1.0 + 1e-6 {
+                    let pos = self.playback_pos;
+                    let visible_end = self.waveform_offset + 1.0 / self.waveform_zoom;
+                    if pos < self.waveform_offset || pos > visible_end {
+                        self.waveform_offset = (pos - 0.5 / self.waveform_zoom)
+                            .clamp(0.0, (1.0 - 1.0 / self.waveform_zoom).max(0.0));
                     }
                 }
 
@@ -570,6 +603,8 @@ impl Rehear {
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
                 self.peaks = None;
+                self.waveform_zoom = 1.0;
+                self.waveform_offset = 0.0;
                 self.waveform_hover = None;
                 self.track_metadata = None;
                 self.cover_art = None;
@@ -763,6 +798,40 @@ impl Rehear {
             }
             Message::WaveformHover(t) => {
                 self.waveform_hover = t;
+            }
+            Message::WaveformViewChanged(zoom, offset) => {
+                self.waveform_zoom = zoom;
+                self.waveform_offset = offset;
+            }
+            Message::ScrubStart(pos) => {
+                self.was_playing_before_scrub = self
+                    .transport
+                    .as_ref()
+                    .map_or(false, |t| t.state == PlaybackState::Playing);
+                self.scrubbing = true;
+                self.engine.send(EngineCommand::Pause);
+                self.last_seek = Some(Instant::now());
+                if let Some(ref t) = self.transport {
+                    if t.duration > Duration::ZERO {
+                        self.playback_pos = pos.as_secs_f64() / t.duration.as_secs_f64();
+                    }
+                }
+                self.engine.send(EngineCommand::Seek(pos));
+            }
+            Message::ScrubMove(pos) => {
+                self.last_seek = Some(Instant::now());
+                if let Some(ref t) = self.transport {
+                    if t.duration > Duration::ZERO {
+                        self.playback_pos = pos.as_secs_f64() / t.duration.as_secs_f64();
+                    }
+                }
+                self.engine.send(EngineCommand::Seek(pos));
+            }
+            Message::ScrubEnd => {
+                self.scrubbing = false;
+                if self.was_playing_before_scrub {
+                    self.engine.send(EngineCommand::Play);
+                }
             }
 
             // -- Metadata ---------------------------------------------------
@@ -1353,16 +1422,34 @@ impl Rehear {
             .map(|t| (t.duration, t.position))
             .unwrap_or((Duration::ZERO, Duration::ZERO));
 
-        let waveform: Element<'_, Message> = waveform::new(
+        let waveform_overview: Element<'_, Message> = waveform::overview(
             self.peaks.clone(),
             dur,
             pos,
             self.loop_in,
             self.loop_out,
+            self.waveform_zoom,
+            self.waveform_offset,
             Message::WaveformSeek,
+        );
+
+        let waveform_detail: Element<'_, Message> = waveform::detail(
+            self.peaks.clone(),
+            dur,
+            pos,
+            self.loop_in,
+            self.loop_out,
+            self.waveform_zoom,
+            self.waveform_offset,
+            self.detected_bpm,
+            self.tempo_ratio,
             Message::WaveformSetLoopIn,
             Message::WaveformSetLoopOut,
             Message::WaveformHover,
+            Message::WaveformViewChanged,
+            Message::ScrubStart,
+            Message::ScrubMove,
+            Message::ScrubEnd,
         );
 
         // -- Timeline --------------------------------------------------------
@@ -1725,7 +1812,8 @@ impl Rehear {
             top_bar,
             search_bar,
             results_panel,
-            waveform,
+            waveform_detail,
+            waveform_overview,
             timeline,
             transport,
             bottom_row,
