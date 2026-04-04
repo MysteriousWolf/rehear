@@ -21,6 +21,8 @@ pub struct LoopRegion {
 pub struct LoadedPayload {
     pub sample_rate: u32,
     pub channels: u16,
+    /// Mono waveform samples, one value per audio frame in [-1, 1].
+    pub waveform_samples: Arc<Vec<f32>>,
     /// Min/max pairs: one per `rehear_core::audio::decoder::PEAK_WINDOW` interleaved samples.
     pub peaks: Arc<Vec<(f32, f32)>>,
 }

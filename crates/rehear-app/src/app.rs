@@ -13,27 +13,26 @@ use iced::{Color, Element, Font, Length, Size, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
-    ALL_KEYS, ALL_SCALES, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
+    ALL_KEYS, ALL_SCALES, AccentColors, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
     ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult,
     SpotifyCredentials, SpotifyTrackInfo, Stem, StemPaths, TrackMetadata, TransportStatus,
-    analyze_bpm_from_path, cached_stems, enrich_track, export_track, fetch_musicbrainz_art,
-    fetch_youtube_thumbnail, is_demucs_available, read_local_metadata, semitone_distance,
-    separate_stems, source::youtube,
+    analyze_bpm_from_path, cached_stems, enrich_track, export_track, extract_accent_colors,
+    fetch_musicbrainz_art, fetch_youtube_thumbnail, is_demucs_available, read_local_metadata,
+    semitone_distance, separate_stems, source::youtube,
 };
 use tracing::{debug, info};
 
 use crate::widgets::waveform;
 
 const CONTROL_PANEL_BREAKPOINT: f32 = 900.0;
-const MIN_SEARCH_HEIGHT: f32 = 36.0;
-const MAX_SEARCH_HEIGHT: f32 = 40.0;
+const SEARCH_HEIGHT: f32 = 40.0;
 const MIN_NOW_PLAYING_HEIGHT: f32 = 88.0;
 const MAX_NOW_PLAYING_HEIGHT: f32 = 120.0;
-const PROGRESS_HEIGHT: f32 = 24.0;
 const MIN_TRANSPORT_HEIGHT: f32 = 42.0;
 const MAX_TRANSPORT_HEIGHT: f32 = 50.0;
 const MIN_CONTROLS_HEIGHT: f32 = 116.0;
 const MAX_CONTROLS_HEIGHT: f32 = 140.0;
+const ACCENT_TRANSITION_DURATION: Duration = Duration::from_millis(300);
 
 // ---------------------------------------------------------------------------
 // App state
@@ -96,8 +95,12 @@ pub struct Rehear {
     // Waveform
     /// Peak data received once when a track loads; None until a track is loaded.
     peaks: Option<Arc<Vec<(f32, f32)>>>,
+    /// Mono audio samples used for high-detail waveform rendering.
+    waveform_samples: Option<Arc<Vec<f32>>>,
     /// Time under the hover cursor; displayed below the waveform.
     waveform_hover: Option<Duration>,
+    /// Shared hover position in track-normalized [0,1].
+    waveform_hover_norm: Option<f64>,
     /// Zoom factor for the detail waveform (1.0 = full song visible).
     waveform_zoom: f64,
     /// Normalised start offset of the detail view window [0.0, 1.0).
@@ -109,11 +112,16 @@ pub struct Rehear {
 
     // Metadata / album art
     track_metadata: Option<TrackMetadata>,
+    accent_colors: Option<AccentColors>,
+    accent_palette: theme::AccentPalette,
+    accent_transition: Option<AccentTransition>,
     /// Decoded cover art ready for display; None until loaded.
     cover_art: Option<iced::widget::image::Handle>,
     cover_art_loading: bool,
     /// YouTube video ID of the currently loaded track, if any.
     youtube_video_id: Option<String>,
+    /// Monotonic generation for async track-bound work.
+    track_load_id: u64,
 
     // Spotify enrichment
     /// Cached credentials (loaded once at startup; None = Spotify disabled).
@@ -154,6 +162,20 @@ pub struct Rehear {
     export_progress_atomic: Option<Arc<AtomicU32>>,
     /// Number of loop repetitions to include when exporting with a loop.
     export_repetitions: u32,
+    playback_time_display: PlaybackTimeDisplay,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AccentTransition {
+    from: theme::AccentPalette,
+    to: theme::AccentPalette,
+    started_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackTimeDisplay {
+    Total,
+    Remaining,
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +198,7 @@ pub enum Message {
     Stop,
     /// Seek to a normalized position in [0.0, 1.0].
     Seek(f64),
+    TogglePlaybackTimeDisplay,
 
     // Search
     SearchQueryChanged(String),
@@ -218,8 +241,8 @@ pub enum Message {
     WaveformSetLoopIn(f64),
     /// Alt+click on waveform sets loop-out (normalised track position).
     WaveformSetLoopOut(f64),
-    /// Hover time (None = cursor left).
-    WaveformHover(Option<Duration>),
+    /// Hover position in track-normalized [0,1] (None = cursor left).
+    WaveformHover(Option<f64>),
     /// Zoom/pan changed by scroll wheel: (zoom, offset_norm).
     WaveformViewChanged(f64, f64),
     /// Scrub started -- carries the initial seek position. Pauses playback.
@@ -230,8 +253,9 @@ pub enum Message {
     ScrubEnd,
 
     // Metadata
-    MetadataLoaded(TrackMetadata),
-    CoverArtFetched(Vec<u8>),
+    MetadataLoaded(u64, TrackMetadata),
+    CoverArtFetched(u64, Vec<u8>),
+    AccentColorsExtracted(u64, AccentColors),
 
     // Spotify enrichment
     /// Trigger a manual Spotify metadata lookup for the current track.
@@ -327,16 +351,22 @@ impl Rehear {
             playback_pos: 0.0,
             transport: None,
             peaks: None,
+            waveform_samples: None,
             waveform_hover: None,
+            waveform_hover_norm: None,
             waveform_zoom: 1.0,
             waveform_offset: 0.0,
             scrubbing: false,
             was_playing_before_scrub: false,
             track_metadata: None,
+            accent_colors: None,
+            accent_palette: theme::AccentPalette::DEFAULT,
+            accent_transition: None,
             cover_art: None,
             show_help: false,
             cover_art_loading: false,
             youtube_video_id: None,
+            track_load_id: 0,
             spotify_creds,
             spotify_loading: false,
             source_key_from_spotify: false,
@@ -354,6 +384,7 @@ impl Rehear {
             export_progress: 0.0,
             export_progress_atomic: None,
             export_repetitions: 10,
+            playback_time_display: PlaybackTimeDisplay::Total,
         };
         (state, Task::none())
     }
@@ -398,6 +429,8 @@ impl Rehear {
             }
 
             Message::FileSelected(path) => {
+                self.track_load_id = self.track_load_id.wrapping_add(1);
+                let track_id = self.track_load_id;
                 self.track_name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -409,10 +442,14 @@ impl Rehear {
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
                 self.peaks = None;
+                self.waveform_samples = None;
                 self.waveform_zoom = 1.0;
                 self.waveform_offset = 0.0;
                 self.waveform_hover = None;
+                self.waveform_hover_norm = None;
                 self.track_metadata = None;
+                self.accent_colors = None;
+                self.accent_transition = None;
                 self.cover_art = None;
                 self.cover_art_loading = false;
                 self.youtube_video_id = None;
@@ -437,7 +474,7 @@ impl Rehear {
                             .await
                             .unwrap_or_default()
                     },
-                    Message::MetadataLoaded,
+                    move |meta| Message::MetadataLoaded(track_id, meta),
                 );
             }
 
@@ -448,11 +485,13 @@ impl Rehear {
             // -- 30 Hz status drain -----------------------------------------
             Message::StatusTick => {
                 let mut bpm_task: Option<Task<Message>> = None;
+                self.tick_accent_transition();
 
                 for status in self.engine.drain_status() {
                     // Pick up peak data emitted once after a successful file load.
                     if let Some(loaded) = &status.loaded {
                         self.peaks = Some(Arc::clone(&loaded.peaks));
+                        self.waveform_samples = Some(Arc::clone(&loaded.waveform_samples));
                         self.loading = false;
                         let secs = status.duration.as_secs();
                         info!(
@@ -504,9 +543,14 @@ impl Rehear {
                     }
                 }
 
+                let is_playing = self
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.state == PlaybackState::Playing);
+
                 // Auto-scroll the detail waveform to keep the cursor visible
-                // when zoomed in and not currently scrubbing.
-                if !self.scrubbing && self.waveform_zoom > 1.0 + 1e-6 {
+                // during active playback when zoomed in and not currently scrubbing.
+                if is_playing && !self.scrubbing && self.waveform_zoom > 1.0 + 1e-6 {
                     let pos = self.playback_pos;
                     let visible_end = self.waveform_offset + 1.0 / self.waveform_zoom;
                     if pos < self.waveform_offset || pos > visible_end {
@@ -544,6 +588,12 @@ impl Rehear {
                         self.engine.send(EngineCommand::Seek(pos));
                     }
                 }
+            }
+            Message::TogglePlaybackTimeDisplay => {
+                self.playback_time_display = match self.playback_time_display {
+                    PlaybackTimeDisplay::Total => PlaybackTimeDisplay::Remaining,
+                    PlaybackTimeDisplay::Remaining => PlaybackTimeDisplay::Total,
+                };
             }
 
             // -- Search -----------------------------------------------------
@@ -601,6 +651,8 @@ impl Rehear {
                 );
             }
             Message::DownloadComplete(path) => {
+                self.track_load_id = self.track_load_id.wrapping_add(1);
+                let track_id = self.track_load_id;
                 info!(path = %path.display(), "download complete, loading file");
                 // Stash video ID before clearing downloading state.
                 let video_id = self.downloading.clone();
@@ -616,10 +668,14 @@ impl Rehear {
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
                 self.peaks = None;
+                self.waveform_samples = None;
                 self.waveform_zoom = 1.0;
                 self.waveform_offset = 0.0;
                 self.waveform_hover = None;
+                self.waveform_hover_norm = None;
                 self.track_metadata = None;
+                self.accent_colors = None;
+                self.accent_transition = None;
                 self.cover_art = None;
                 self.cover_art_loading = video_id.is_some();
                 self.youtube_video_id = video_id.clone();
@@ -645,12 +701,12 @@ impl Rehear {
                             .await
                             .unwrap_or_default()
                     },
-                    Message::MetadataLoaded,
+                    move |meta| Message::MetadataLoaded(track_id, meta),
                 );
                 if let Some(vid) = video_id {
                     let thumb_task = Task::perform(
                         async move { fetch_youtube_thumbnail(&vid).await.unwrap_or_default() },
-                        Message::CoverArtFetched,
+                        move |bytes| Message::CoverArtFetched(track_id, bytes),
                     );
                     return Task::batch([meta_task, thumb_task]);
                 }
@@ -817,7 +873,13 @@ impl Rehear {
                 }
             }
             Message::WaveformHover(t) => {
-                self.waveform_hover = t;
+                self.waveform_hover_norm = t;
+                self.waveform_hover = match (t, self.transport.as_ref()) {
+                    (Some(norm), Some(transport)) if transport.duration > Duration::ZERO => Some(
+                        Duration::from_secs_f64(norm * transport.duration.as_secs_f64()),
+                    ),
+                    _ => None,
+                };
             }
             Message::WaveformViewChanged(zoom, offset) => {
                 self.waveform_zoom = zoom;
@@ -855,21 +917,25 @@ impl Rehear {
             }
 
             // -- Metadata ---------------------------------------------------
-            Message::MetadataLoaded(meta) => {
+            Message::MetadataLoaded(track_id, meta) => {
+                if track_id != self.track_load_id {
+                    return Task::none();
+                }
                 debug!(
                     title = ?meta.title,
                     artist = ?meta.artist,
                     has_art = meta.cover_art.is_some(),
                     "metadata loaded"
                 );
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+
                 // If embedded art arrived with the metadata, use it immediately
                 // (highest priority: embedded > YouTube thumbnail > MusicBrainz).
                 if let Some(ref bytes) = meta.cover_art {
                     self.cover_art = Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
                     self.cover_art_loading = false;
+                    tasks.push(self.extract_accent_task(track_id, bytes.clone()));
                 }
-
-                let mut tasks: Vec<Task<Message>> = Vec::new();
 
                 // If we have artist + title but still no art, try MusicBrainz.
                 if self.cover_art.is_none() && meta.artist.is_some() && meta.title.is_some() {
@@ -882,8 +948,10 @@ impl Rehear {
                                 .await
                                 .unwrap_or_default()
                         },
-                        Message::CoverArtFetched,
+                        move |bytes| Message::CoverArtFetched(track_id, bytes),
                     ));
+                } else if meta.cover_art.is_none() {
+                    self.set_track_accent_colors(None);
                 }
 
                 // Auto-trigger Spotify enrichment when credentials are available.
@@ -970,11 +1038,24 @@ impl Rehear {
                 }
             }
 
-            Message::CoverArtFetched(bytes) => {
+            Message::CoverArtFetched(track_id, bytes) => {
+                if track_id != self.track_load_id {
+                    return Task::none();
+                }
                 self.cover_art_loading = false;
                 if !bytes.is_empty() {
-                    self.cover_art = Some(iced::widget::image::Handle::from_bytes(bytes));
+                    self.cover_art = Some(iced::widget::image::Handle::from_bytes(bytes.clone()));
+                    return self.extract_accent_task(track_id, bytes);
+                } else {
+                    self.set_track_accent_colors(None);
                 }
+            }
+
+            Message::AccentColorsExtracted(track_id, colors) => {
+                if track_id != self.track_load_id {
+                    return Task::none();
+                }
+                self.set_track_accent_colors(Some(colors));
             }
 
             // -- Stem separation -------------------------------------------
@@ -1300,6 +1381,51 @@ impl Rehear {
         }
     }
 
+    fn extract_accent_task(&self, track_id: u64, image_bytes: Vec<u8>) -> Task<Message> {
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || extract_accent_colors(&image_bytes))
+                    .await
+                    .unwrap_or_default()
+            },
+            move |colors| Message::AccentColorsExtracted(track_id, colors),
+        )
+    }
+
+    fn set_track_accent_colors(&mut self, colors: Option<AccentColors>) {
+        self.accent_colors = colors;
+        let next = colors
+            .map(accent_palette_from_core)
+            .unwrap_or(theme::AccentPalette::DEFAULT);
+        self.start_accent_transition(next);
+    }
+
+    fn start_accent_transition(&mut self, next: theme::AccentPalette) {
+        if self.accent_palette == next {
+            self.accent_transition = None;
+            return;
+        }
+
+        self.accent_transition = Some(AccentTransition {
+            from: self.accent_palette,
+            to: next,
+            started_at: Instant::now(),
+        });
+    }
+
+    fn tick_accent_transition(&mut self) {
+        let Some(transition) = self.accent_transition else {
+            return;
+        };
+
+        let elapsed = transition.started_at.elapsed();
+        let t = (elapsed.as_secs_f32() / ACCENT_TRANSITION_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        self.accent_palette = mix_accent_palette(transition.from, transition.to, t);
+        if t >= 1.0 {
+            self.accent_transition = None;
+        }
+    }
+
     fn sync_loop_region(&mut self) {
         if !self.loop_enabled {
             self.engine.send(EngineCommand::SetLoopRegion(None));
@@ -1369,6 +1495,8 @@ impl Rehear {
     fn view_for_size(&self, size: Size) -> Element<'_, Message> {
         let loaded = self.transport.is_some();
         let metrics = LayoutMetrics::from_window(size);
+        let accent_palette = self.accent_palette;
+        let waveform_palette = waveform::WaveformPalette::from_accent(accent_palette);
 
         // -- Top bar: album art + track metadata -----------------------------
         let title_str = self
@@ -1424,7 +1552,7 @@ impl Rehear {
                         .height(metrics.now_playing_height)
                         .center_x(Length::Shrink)
                         .center_y(Length::Shrink)
-                        .style(theme::art_placeholder),
+                        .style(theme::art_placeholder_tinted(accent_palette)),
                     meta_col,
                 ]
                 .spacing(metrics.section_gap)
@@ -1438,6 +1566,8 @@ impl Rehear {
         };
 
         let top_bar = container(top_bar_content)
+            .style(theme::now_playing_bar(accent_palette))
+            .padding([10, 12])
             .height(metrics.now_playing_height)
             .width(Length::Fill);
 
@@ -1494,8 +1624,7 @@ impl Rehear {
                 .width(Length::Fill),
         )
         .height(metrics.search_height)
-        .width(Length::Fill)
-        .center_y(Length::Fill);
+        .width(Length::Fill);
 
         // -- Search results / status ----------------------------------------
         let results_panel = self.build_results_panel();
@@ -1509,19 +1638,26 @@ impl Rehear {
 
         let waveform_overview: Element<'_, Message> = waveform::overview(
             self.peaks.clone(),
+            waveform_palette,
             dur,
             pos,
+            self.waveform_hover_norm,
             self.loop_in,
             self.loop_out,
             self.waveform_zoom,
             self.waveform_offset,
             Message::WaveformSeek,
+            Message::WaveformHover,
+            Message::WaveformViewChanged,
         );
 
         let waveform_detail: Element<'_, Message> = waveform::detail(
             self.peaks.clone(),
+            self.waveform_samples.clone(),
+            waveform_palette,
             dur,
             pos,
+            self.waveform_hover_norm,
             self.loop_in,
             self.loop_out,
             self.waveform_zoom,
@@ -1537,38 +1673,37 @@ impl Rehear {
             Message::ScrubEnd,
         );
 
-        // -- Timeline --------------------------------------------------------
-        let hover_str = self.waveform_hover.map(fmt_duration_ms).unwrap_or_default();
-        let pos_str = fmt_position(self.transport.as_ref());
-        let seek = if loaded {
-            slider(0.0..=1.0, self.playback_pos, Message::Seek)
-                .style(theme::slider_accent)
-                .width(Length::Fill)
-        } else {
-            slider(0.0..=1.0, 0.0, |_| Message::Seek(0.0))
-                .style(theme::slider_accent)
-                .width(Length::Fill)
-        };
-        let timeline = container(
+        // -- Overview info ---------------------------------------------------
+        let hover_str = self
+            .waveform_hover
+            .map(fmt_duration_ms)
+            .unwrap_or_else(|| "--:--.--".into());
+        let playback_label =
+            fmt_playback_label(self.transport.as_ref(), self.playback_time_display);
+        let waveform_overview_row = container(
             row![
-                text(pos_str)
-                    .font(Font::MONOSPACE)
-                    .size(13)
-                    .style(theme::text_dim)
-                    .width(140),
-                seek,
+                button(
+                    text(playback_label)
+                        .font(Font::MONOSPACE)
+                        .size(13)
+                        .style(theme::text_dim),
+                )
+                .style(theme::btn_ghost)
+                .padding([1, 2])
+                .on_press(Message::TogglePlaybackTimeDisplay)
+                .width(122),
+                waveform_overview,
                 text(hover_str)
                     .font(Font::MONOSPACE)
                     .size(13)
                     .style(theme::text_dim)
-                    .width(80),
+                    .width(72),
             ]
-            .spacing(metrics.section_gap)
+            .spacing((metrics.waveform_gap * 0.5).max(2.0))
             .align_y(iced::alignment::Vertical::Center),
         )
-        .height(PROGRESS_HEIGHT)
         .width(Length::Fill)
-        .center_y(Length::Fill);
+        .center_y(Length::Shrink);
 
         // -- Transport controls (centred) ------------------------------------
         let is_playing = self
@@ -1584,13 +1719,13 @@ impl Rehear {
         let play_pause: Element<'_, Message> = if is_playing {
             button(icon_pause)
                 .padding(8)
-                .style(theme::btn_primary)
+                .style(theme::btn_primary_tinted(accent_palette))
                 .on_press(Message::Pause)
                 .into()
         } else if loaded {
             button(icon_play)
                 .padding(8)
-                .style(theme::btn_primary)
+                .style(theme::btn_primary_tinted(accent_palette))
                 .on_press(Message::Play)
                 .into()
         } else {
@@ -1600,7 +1735,7 @@ impl Rehear {
                     .height(20),
             )
             .padding(8)
-            .style(theme::btn_primary)
+            .style(theme::btn_primary_tinted(accent_palette))
             .into()
         };
         let icon_stop = svg(svg::Handle::from_memory(icons::STOP))
@@ -1731,7 +1866,7 @@ impl Rehear {
                             |_| Message::Noop
                         }
                     })
-                    .style(theme::slider_accent)
+                    .style(theme::slider_accent_tinted(accent_palette))
                     .width(Length::Fill),
                     text(shift_label).font(Font::MONOSPACE).size(12).width(42),
                 ]
@@ -1819,7 +1954,7 @@ impl Rehear {
                         }
                     })
                     .step(0.01)
-                    .style(theme::slider_accent)
+                    .style(theme::slider_accent_tinted(accent_palette))
                     .width(Length::Fill),
                     text(format!("{tempo_pct}%"))
                         .font(Font::MONOSPACE)
@@ -1881,7 +2016,7 @@ impl Rehear {
                         .font(Font::MONOSPACE)
                         .size(12)
                         .style(theme::text_dim)
-                        .width(Length::Fill),
+                        .width(88),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -1898,7 +2033,7 @@ impl Rehear {
                         .font(Font::MONOSPACE)
                         .size(12)
                         .style(theme::text_dim)
-                        .width(Length::Fill),
+                        .width(88),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -1912,7 +2047,7 @@ impl Rehear {
                         }
                     })
                     .step(100u32)
-                    .style(theme::slider_accent)
+                    .style(theme::slider_accent_tinted(accent_palette))
                     .width(Length::Fill),
                     text(format!("{} ms", self.loop_delay_ms))
                         .font(Font::MONOSPACE)
@@ -1957,7 +2092,7 @@ impl Rehear {
                             |_| Message::Noop
                         }
                     })
-                    .style(theme::slider_accent)
+                    .style(theme::slider_accent_tinted(accent_palette))
                     .width(Length::Fill),
                     text(format!("{}", self.count_in_bars))
                         .font(Font::MONOSPACE)
@@ -1997,36 +2132,70 @@ impl Rehear {
         // -- Stems panel (only shown when demucs is available or stems exist) -
         let stems_panel: Option<Element<'_, Message>> = self.build_stems_panel();
 
-        let mut main_col = column![
-            search_bar,
-            results_panel,
-            top_bar,
-            container(
-                column![
-                    container(waveform_detail)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    waveform_overview,
-                ]
-                .spacing(metrics.waveform_gap)
-                .width(Length::Fill)
-            )
+        let waveform_section = container(
+            column![
+                container(waveform_detail)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                waveform_overview_row,
+            ]
+            .spacing(metrics.waveform_gap)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::FillPortion(3));
+
+        let mut main_col = column![top_bar, waveform_section, transport, controls,]
+            .spacing(metrics.section_gap)
             .width(Length::Fill)
-            .height(Length::Fill),
-            timeline,
-            transport,
-            controls,
-        ]
-        .spacing(metrics.section_gap);
+            .height(Length::Fill);
         if let Some(panel) = stems_panel {
             main_col = main_col.push(panel);
         }
 
-        container(main_col)
-            .padding(metrics.padding())
+        let body = container(main_col)
+            .padding(iced::Padding {
+                top: metrics.section_gap,
+                right: metrics.side_padding,
+                bottom: metrics.bottom_padding,
+                left: metrics.side_padding,
+            })
+            .width(Length::Fill)
+            .height(Length::FillPortion(1));
+
+        let pinned_search = container(search_bar)
+            .padding(iced::Padding {
+                top: metrics.top_padding,
+                right: metrics.side_padding,
+                bottom: 0.0,
+                left: metrics.side_padding,
+            })
+            .width(Length::Fill);
+
+        let main_layout: Element<'_, Message> = column![pinned_search, body]
+            .spacing(metrics.section_gap)
             .width(Length::Fill)
             .height(Length::Fill)
-            .into()
+            .into();
+
+        if let Some(results_panel) = results_panel {
+            let results_overlay: Element<'_, Message> = container(results_panel)
+                .padding(iced::Padding {
+                    top: metrics.top_padding + metrics.search_height + metrics.section_gap,
+                    right: metrics.side_padding,
+                    bottom: 0.0,
+                    left: metrics.side_padding,
+                })
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Top)
+                .into();
+
+            iced::widget::stack([main_layout, results_overlay]).into()
+        } else {
+            main_layout
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -2124,7 +2293,7 @@ impl Rehear {
                         vol: v
                     })
                     .step(0.01)
-                    .style(theme::slider_accent)
+                    .style(theme::slider_accent_tinted(self.accent_palette))
                     .width(Length::Fill),
                     text(vol_pct).font(Font::MONOSPACE).size(12).width(38),
                 ]
@@ -2150,30 +2319,44 @@ impl Rehear {
         )
     }
 
-    fn build_results_panel(&self) -> Element<'_, Message> {
+    fn build_results_panel(&self) -> Option<Element<'_, Message>> {
         if let Some(ref err) = self.search_error {
-            return text(format!("Search error: {err}"))
-                .style(theme::text_error)
-                .size(12)
+            return Some(
+                container(
+                    text(format!("Search error: {err}"))
+                        .style(theme::text_error)
+                        .size(12),
+                )
+                .style(theme::card)
+                .padding(10)
                 .width(Length::Fill)
-                .into();
+                .into(),
+            );
         }
         if let Some(ref err) = self.download_error {
-            return text(format!("Download error: {err}"))
-                .style(theme::text_error)
-                .size(12)
+            return Some(
+                container(
+                    text(format!("Download error: {err}"))
+                        .style(theme::text_error)
+                        .size(12),
+                )
+                .style(theme::card)
+                .padding(10)
                 .width(Length::Fill)
-                .into();
+                .into(),
+            );
         }
         if self.searching {
-            return text("Searching...")
-                .size(12)
-                .style(theme::text_dim)
-                .width(Length::Fill)
-                .into();
+            return Some(
+                container(text("Searching...").size(12).style(theme::text_dim))
+                    .style(theme::card)
+                    .padding(10)
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
         if self.search_results.is_empty() {
-            return row![].width(Length::Fill).into();
+            return None;
         }
 
         let items: Vec<Element<'_, Message>> = self
@@ -2182,10 +2365,17 @@ impl Rehear {
             .map(|r| self.build_result_row(r))
             .collect();
 
-        scrollable(column(items).spacing(2).width(Length::Fill))
-            .height(Length::Fixed(180.0))
+        Some(
+            container(
+                scrollable(column(items).spacing(2).width(Length::Fill))
+                    .height(Length::Fixed(180.0))
+                    .width(Length::Fill),
+            )
+            .style(theme::card)
+            .padding(8)
             .width(Length::Fill)
-            .into()
+            .into(),
+        )
     }
 
     fn build_result_row<'a>(&self, r: &'a SearchResult) -> Element<'a, Message> {
@@ -2330,53 +2520,91 @@ impl LayoutMetrics {
             side_padding,
             bottom_padding,
             top_padding,
-            search_height: lerp(MIN_SEARCH_HEIGHT, MAX_SEARCH_HEIGHT, compactness),
+            search_height: SEARCH_HEIGHT,
             now_playing_height: lerp(MIN_NOW_PLAYING_HEIGHT, MAX_NOW_PLAYING_HEIGHT, compactness),
             transport_height: lerp(MIN_TRANSPORT_HEIGHT, MAX_TRANSPORT_HEIGHT, compactness),
             controls_height: lerp(MIN_CONTROLS_HEIGHT, MAX_CONTROLS_HEIGHT, compactness),
         }
     }
+}
 
-    fn padding(&self) -> iced::Padding {
-        iced::Padding {
-            top: self.top_padding,
-            right: self.side_padding,
-            bottom: self.bottom_padding,
-            left: self.side_padding,
-        }
+fn accent_palette_from_core(colors: AccentColors) -> theme::AccentPalette {
+    theme::AccentPalette {
+        primary: rgb8(colors.primary),
+        secondary: rgb8(colors.secondary),
+        background: rgb8(colors.background),
     }
 }
 
-fn fmt_position(transport: Option<&TransportStatus>) -> String {
+fn rgb8(rgb: [u8; 3]) -> Color {
+    Color::from_rgb8(rgb[0], rgb[1], rgb[2])
+}
+
+fn mix_accent_palette(
+    from: theme::AccentPalette,
+    to: theme::AccentPalette,
+    t: f32,
+) -> theme::AccentPalette {
+    theme::AccentPalette {
+        primary: theme::mix(from.primary, to.primary, t),
+        secondary: theme::mix(from.secondary, to.secondary, t),
+        background: theme::mix(from.background, to.background, t),
+    }
+}
+
+fn fmt_playback_label(transport: Option<&TransportStatus>, display: PlaybackTimeDisplay) -> String {
     match transport {
-        None => "--:-- / --:--".into(),
+        None => "00:00 /  00:00".into(),
         Some(t) => {
             let p = t.position.as_secs();
             let d = t.duration.as_secs();
-            format!("{}:{:02} / {}:{:02}", p / 60, p % 60, d / 60, d % 60)
+            let rhs = match display {
+                PlaybackTimeDisplay::Total => fmt_signed_clock_secs(d, false),
+                PlaybackTimeDisplay::Remaining => {
+                    let remaining = d.saturating_sub(p);
+                    fmt_signed_clock_secs(remaining, true)
+                }
+            };
+            format!("{} / {rhs}", fmt_clock_secs(p))
         }
     }
 }
 
 fn fmt_loop_time(t: Option<Duration>) -> String {
     match t {
-        None => "--:--.---".into(),
-        Some(d) => {
-            let ms = d.as_millis();
-            format!("{}:{:02}.{:03}", ms / 60000, (ms % 60000) / 1000, ms % 1000)
-        }
+        None => "00:00.000".into(),
+        Some(d) => fmt_clock_millis(d.as_millis()),
     }
 }
 
 /// Format a duration as `M:SS.cc` for the waveform hover tooltip.
 fn fmt_duration_ms(d: Duration) -> String {
-    let ms = d.as_millis();
-    format!(
-        "{}:{:02}.{:02}",
-        ms / 60000,
-        (ms % 60000) / 1000,
-        (ms % 1000) / 10
-    )
+    fmt_clock_centis(d.as_millis())
+}
+
+fn fmt_clock_secs(secs: u64) -> String {
+    let minutes = secs / 60;
+    let seconds = secs % 60;
+    format!("{minutes:02}:{seconds:02}")
+}
+
+fn fmt_signed_clock_secs(secs: u64, negative: bool) -> String {
+    let sign = if negative { '-' } else { ' ' };
+    format!("{sign}{}", fmt_clock_secs(secs))
+}
+
+fn fmt_clock_centis(ms: u128) -> String {
+    let minutes = ms / 60000;
+    let seconds = (ms % 60000) / 1000;
+    let centis = (ms % 1000) / 10;
+    format!("{minutes:02}:{seconds:02}.{centis:02}")
+}
+
+fn fmt_clock_millis(ms: u128) -> String {
+    let minutes = ms / 60000;
+    let seconds = (ms % 60000) / 1000;
+    let millis = ms % 1000;
+    format!("{minutes:02}:{seconds:02}.{millis:03}")
 }
 
 fn lerp(min: f32, max: f32, t: f32) -> f32 {

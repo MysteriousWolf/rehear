@@ -300,6 +300,7 @@ fn handle_command(
                                 loaded: Some(LoadedPayload {
                                     sample_rate: audio.sample_rate,
                                     channels: audio.channels,
+                                    waveform_samples: Arc::clone(&audio.waveform_samples),
                                     peaks: Arc::new(audio.peaks.clone()),
                                 }),
                                 stems_active: false,
@@ -525,8 +526,10 @@ fn start_count_in(bpm: f64, bars: u8, beats_per_bar: u8) -> Option<AudioOutput> 
     }
     let total_frames = click_samples.len();
     let duration = std::time::Duration::from_secs_f64(total_frames as f64 / CLICK_SR as f64);
+    let waveform_samples = std::sync::Arc::new(click_samples.clone());
     let audio = DecodedAudio {
         samples: std::sync::Arc::new(click_samples),
+        waveform_samples,
         sample_rate: CLICK_SR,
         channels: 1,
         duration,

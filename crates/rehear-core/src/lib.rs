@@ -15,6 +15,7 @@ pub use dsp::stems::{
 };
 pub use engine::Engine;
 pub use music::{ALL_KEYS, ALL_SCALES, Key, MusicalKey, Scale, semitone_distance};
+pub use source::colors::{AccentColors, extract_accent_colors};
 pub use source::metadata::{
     TrackMetadata, fetch_musicbrainz_art, fetch_youtube_thumbnail, read_local_metadata,
 };

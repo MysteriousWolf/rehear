@@ -30,6 +30,8 @@ pub enum DecodeError {
 pub struct DecodedAudio {
     /// Interleaved f32 PCM, layout: [L0, R0, L1, R1, ...]
     pub samples: Arc<Vec<f32>>,
+    /// Mono mixdown used for high-detail waveform rendering.
+    pub waveform_samples: Arc<Vec<f32>>,
     pub sample_rate: u32,
     pub channels: u16,
     pub duration: Duration,
@@ -113,6 +115,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, DecodeError> {
     let total_frames = samples.len() / channels as usize;
     let duration = Duration::from_secs_f64(total_frames as f64 / sample_rate as f64);
     let peaks = compute_peaks(&samples);
+    let waveform_samples = compute_waveform_samples(&samples, channels as usize);
 
     info!(
         sample_rate,
@@ -124,6 +127,7 @@ pub fn decode_file(path: &Path) -> Result<DecodedAudio, DecodeError> {
 
     Ok(DecodedAudio {
         samples: Arc::new(samples),
+        waveform_samples: Arc::new(waveform_samples),
         sample_rate,
         channels,
         duration,
@@ -178,5 +182,16 @@ fn compute_peaks(samples: &[f32]) -> Vec<(f32, f32)> {
             }
             (mn, mx)
         })
+        .collect()
+}
+
+fn compute_waveform_samples(samples: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return samples.to_vec();
+    }
+
+    samples
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
         .collect()
 }
