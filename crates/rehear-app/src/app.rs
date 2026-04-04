@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key as KbKey, Modifiers};
 use iced::widget::{
-    button, column, container, pick_list, row, scrollable, slider, svg, text, text_input,
+    button, column, container, pick_list, responsive, row, scrollable, slider, svg, text,
+    text_input,
 };
-use iced::{Color, Element, Font, Length, Subscription, Task};
+use iced::{Color, Element, Font, Length, Size, Subscription, Task};
 
 use crate::{icons, theme};
 use rehear_core::{
@@ -22,6 +23,17 @@ use rehear_core::{
 use tracing::{debug, info};
 
 use crate::widgets::waveform;
+
+const CONTROL_PANEL_BREAKPOINT: f32 = 900.0;
+const MIN_SEARCH_HEIGHT: f32 = 36.0;
+const MAX_SEARCH_HEIGHT: f32 = 40.0;
+const MIN_NOW_PLAYING_HEIGHT: f32 = 88.0;
+const MAX_NOW_PLAYING_HEIGHT: f32 = 120.0;
+const PROGRESS_HEIGHT: f32 = 24.0;
+const MIN_TRANSPORT_HEIGHT: f32 = 42.0;
+const MAX_TRANSPORT_HEIGHT: f32 = 50.0;
+const MIN_CONTROLS_HEIGHT: f32 = 116.0;
+const MAX_CONTROLS_HEIGHT: f32 = 140.0;
 
 // ---------------------------------------------------------------------------
 // App state
@@ -1339,26 +1351,26 @@ impl Rehear {
     // ---------------------------------------------------------------------------
 
     pub fn view(&self) -> Element<'_, Message> {
+        let content = responsive(|size| self.view_for_size(size));
+
+        let main: Element<'_, Message> = container(content)
+            .style(theme::root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        if self.show_help {
+            iced::widget::stack([main, self.build_help_overlay()]).into()
+        } else {
+            main
+        }
+    }
+
+    fn view_for_size(&self, size: Size) -> Element<'_, Message> {
         let loaded = self.transport.is_some();
+        let metrics = LayoutMetrics::from_window(size);
 
         // -- Top bar: album art + track metadata -----------------------------
-        let art_element: Element<'_, Message> = if let Some(ref handle) = self.cover_art {
-            iced::widget::image(handle.clone())
-                .width(72)
-                .height(72)
-                .into()
-        } else {
-            container(
-                text(if self.cover_art_loading { "..." } else { "" })
-                    .size(10)
-                    .style(theme::text_dim),
-            )
-            .width(72)
-            .height(72)
-            .style(theme::art_placeholder)
-            .into()
-        };
-
         let title_str = self
             .track_metadata
             .as_ref()
@@ -1382,18 +1394,52 @@ impl Rehear {
             .and_then(|m| m.album.as_deref())
             .unwrap_or("");
 
-        let meta_col: Element<'_, Message> = column![
-            text(title_str).size(16),
-            text(artist_str).size(12).style(theme::text_dim),
-            text(album_str).size(11).style(theme::text_dim),
-        ]
-        .spacing(3)
+        let meta_col = container(
+            column![
+                text(title_str).size(16),
+                text(artist_str).size(12).style(theme::text_dim),
+                text(album_str).size(11).style(theme::text_dim),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+        )
         .width(Length::Fill)
-        .into();
+        .center_y(Length::Fill);
 
-        let top_bar = row![art_element, meta_col]
-            .spacing(12)
-            .align_y(iced::alignment::Vertical::Center);
+        let top_bar_content: Element<'_, Message> = if let Some(ref handle) = self.cover_art {
+            let art = iced::widget::image(handle.clone())
+                .width(metrics.now_playing_height)
+                .height(metrics.now_playing_height);
+
+            row![art, meta_col]
+                .spacing(metrics.section_gap)
+                .align_y(iced::alignment::Vertical::Center)
+                .width(Length::Fill)
+                .into()
+        } else {
+            let content = if self.cover_art_loading {
+                row![
+                    container(text("...").size(10).style(theme::text_dim))
+                        .width(metrics.now_playing_height)
+                        .height(metrics.now_playing_height)
+                        .center_x(Length::Shrink)
+                        .center_y(Length::Shrink)
+                        .style(theme::art_placeholder),
+                    meta_col,
+                ]
+                .spacing(metrics.section_gap)
+                .align_y(iced::alignment::Vertical::Center)
+                .width(Length::Fill)
+                .into()
+            } else {
+                meta_col.into()
+            };
+            content
+        };
+
+        let top_bar = container(top_bar_content)
+            .height(metrics.now_playing_height)
+            .width(Length::Fill);
 
         // -- Search bar ------------------------------------------------------
         // Accepts YouTube search queries and local file paths (auto-detected).
@@ -1402,6 +1448,7 @@ impl Rehear {
             .id(iced::widget::Id::new("search_bar"))
             .on_input(Message::SearchQueryChanged)
             .on_submit(Message::SearchSubmit)
+            .padding([8, 12])
             .style(theme::text_input_dark)
             .width(Length::Fill);
 
@@ -1440,7 +1487,15 @@ impl Rehear {
             }
         };
 
-        let search_bar = row![search_input, file_pick_btn, search_btn, export_btn].spacing(8);
+        let search_bar = container(
+            row![search_input, file_pick_btn, search_btn, export_btn]
+                .spacing(metrics.section_gap)
+                .align_y(iced::alignment::Vertical::Center)
+                .width(Length::Fill),
+        )
+        .height(metrics.search_height)
+        .width(Length::Fill)
+        .center_y(Length::Fill);
 
         // -- Search results / status ----------------------------------------
         let results_panel = self.build_results_panel();
@@ -1494,8 +1549,7 @@ impl Rehear {
                 .style(theme::slider_accent)
                 .width(Length::Fill)
         };
-        let loop_bar = self.build_loop_bar();
-        let timeline = column![
+        let timeline = container(
             row![
                 text(pos_str)
                     .font(Font::MONOSPACE)
@@ -1509,11 +1563,12 @@ impl Rehear {
                     .style(theme::text_dim)
                     .width(80),
             ]
-            .spacing(8)
+            .spacing(metrics.section_gap)
             .align_y(iced::alignment::Vertical::Center),
-            loop_bar,
-        ]
-        .spacing(2);
+        )
+        .height(PROGRESS_HEIGHT)
+        .width(Length::Fill)
+        .center_y(Length::Fill);
 
         // -- Transport controls (centred) ------------------------------------
         let is_playing = self
@@ -1569,9 +1624,10 @@ impl Rehear {
         };
         let transport = container(
             row![stop_btn, play_pause]
-                .spacing(8)
+                .spacing(metrics.section_gap)
                 .align_y(iced::alignment::Vertical::Center),
         )
+        .height(metrics.transport_height)
         .center_x(Length::Fill);
 
         // -- Pitch panel -----------------------------------------------------
@@ -1686,7 +1742,8 @@ impl Rehear {
         )
         .style(theme::card)
         .padding(12)
-        .width(Length::Fill);
+        .width(Length::FillPortion(1))
+        .height(metrics.controls_height);
 
         // -- Tempo panel -----------------------------------------------------
         let detected_label = match (self.detecting_bpm, self.detected_bpm) {
@@ -1776,7 +1833,8 @@ impl Rehear {
         )
         .style(theme::card)
         .padding(12)
-        .width(Length::Fill);
+        .width(Length::FillPortion(1))
+        .height(metrics.controls_height);
 
         // -- Loop panel ------------------------------------------------------
         let loop_in_str = fmt_loop_time(self.loop_in);
@@ -1868,7 +1926,8 @@ impl Rehear {
         )
         .style(theme::card)
         .padding(12)
-        .width(Length::Fill);
+        .width(Length::FillPortion(1))
+        .height(metrics.controls_height);
 
         // -- Count-in panel --------------------------------------------------
         let count_toggle_style = if self.count_in_enabled {
@@ -1912,55 +1971,62 @@ impl Rehear {
         )
         .style(theme::card)
         .padding(12)
-        .width(Length::Fill);
+        .width(Length::FillPortion(1))
+        .height(metrics.controls_height);
 
-        let bottom_row = row![pitch_panel, tempo_panel, loop_panel, count_panel].spacing(8);
+        let controls = if size.width < CONTROL_PANEL_BREAKPOINT {
+            column![
+                row![pitch_panel, tempo_panel]
+                    .spacing(metrics.section_gap)
+                    .width(Length::Fill),
+                row![loop_panel, count_panel]
+                    .spacing(metrics.section_gap)
+                    .width(Length::Fill),
+            ]
+            .spacing(metrics.section_gap)
+            .width(Length::Fill)
+        } else {
+            column![
+                row![pitch_panel, tempo_panel, loop_panel, count_panel]
+                    .spacing(metrics.section_gap)
+                    .width(Length::Fill)
+            ]
+            .width(Length::Fill)
+        };
 
         // -- Stems panel (only shown when demucs is available or stems exist) -
         let stems_panel: Option<Element<'_, Message>> = self.build_stems_panel();
 
         let mut main_col = column![
-            top_bar,
             search_bar,
             results_panel,
-            waveform_detail,
-            waveform_overview,
+            top_bar,
+            container(
+                column![
+                    container(waveform_detail)
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                    waveform_overview,
+                ]
+                .spacing(metrics.waveform_gap)
+                .width(Length::Fill)
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
             timeline,
             transport,
-            bottom_row,
+            controls,
         ]
-        .spacing(12);
+        .spacing(metrics.section_gap);
         if let Some(panel) = stems_panel {
             main_col = main_col.push(panel);
         }
 
-        let main: Element<'_, Message> = container(main_col)
-            .style(theme::root)
-            // On macOS the titlebar is transparent and the content view is
-            // full-size, so add extra top padding to clear the traffic-light
-            // buttons (~28 pt tall) while keeping 16 pt on all other sides.
-            .padding({
-                let top = if cfg!(target_os = "macos") {
-                    44.0_f32
-                } else {
-                    16.0_f32
-                };
-                iced::Padding {
-                    top,
-                    right: 16.0,
-                    bottom: 16.0,
-                    left: 16.0,
-                }
-            })
+        container(main_col)
+            .padding(metrics.padding())
             .width(Length::Fill)
             .height(Length::Fill)
-            .into();
-
-        if self.show_help {
-            iced::widget::stack([main, self.build_help_overlay()]).into()
-        } else {
-            main
-        }
+            .into()
     }
 
     // ---------------------------------------------------------------------------
@@ -2228,54 +2294,58 @@ impl Rehear {
             .center_y(Length::Fill)
             .into()
     }
-
-    fn build_loop_bar(&self) -> Element<'_, Message> {
-        let dur = match self
-            .transport
-            .as_ref()
-            .filter(|t| t.duration > Duration::ZERO)
-        {
-            Some(t) => t.duration.as_secs_f64(),
-            None => return row![].width(Length::Fill).into(),
-        };
-
-        let (lo, hi) = match (self.loop_in, self.loop_out) {
-            (Some(a), Some(b)) => {
-                let a = a.as_secs_f64() / dur;
-                let b = b.as_secs_f64() / dur;
-                if a <= b { (a, b) } else { (b, a) }
-            }
-            _ => return row![].width(Length::Fill).into(),
-        };
-
-        let total: u16 = 10000;
-        let left = (lo.clamp(0.0, 1.0) * total as f64) as u16;
-        let right_end = (hi.clamp(0.0, 1.0) * total as f64) as u16;
-        let mid = right_end.saturating_sub(left).max(1);
-        let right = total.saturating_sub(left.saturating_add(mid));
-
-        let bar = row![
-            container(text(""))
-                .width(Length::FillPortion(left))
-                .height(Length::Fixed(3.0)),
-            container(text(""))
-                .width(Length::FillPortion(mid))
-                .height(Length::Fixed(3.0))
-                .style(theme::loop_region_fill),
-            container(text(""))
-                .width(Length::FillPortion(right))
-                .height(Length::Fixed(3.0)),
-        ]
-        .width(Length::Fill);
-
-        // Indent the bar by the fixed width of the position text column (140 px).
-        row![container(text("")).width(Length::Fixed(148.0)), bar,].into()
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+struct LayoutMetrics {
+    section_gap: f32,
+    waveform_gap: f32,
+    side_padding: f32,
+    bottom_padding: f32,
+    top_padding: f32,
+    search_height: f32,
+    now_playing_height: f32,
+    transport_height: f32,
+    controls_height: f32,
+}
+
+impl LayoutMetrics {
+    fn from_window(size: Size) -> Self {
+        let compactness = ((size.height - 500.0) / 200.0).clamp(0.0, 1.0);
+        let section_gap = lerp(8.0, 12.0, compactness);
+        let side_padding = lerp(12.0, 16.0, compactness);
+        let bottom_padding = side_padding;
+        let top_padding = if cfg!(target_os = "macos") {
+            lerp(36.0, 44.0, compactness)
+        } else {
+            side_padding
+        };
+
+        Self {
+            section_gap,
+            waveform_gap: section_gap * 0.5,
+            side_padding,
+            bottom_padding,
+            top_padding,
+            search_height: lerp(MIN_SEARCH_HEIGHT, MAX_SEARCH_HEIGHT, compactness),
+            now_playing_height: lerp(MIN_NOW_PLAYING_HEIGHT, MAX_NOW_PLAYING_HEIGHT, compactness),
+            transport_height: lerp(MIN_TRANSPORT_HEIGHT, MAX_TRANSPORT_HEIGHT, compactness),
+            controls_height: lerp(MIN_CONTROLS_HEIGHT, MAX_CONTROLS_HEIGHT, compactness),
+        }
+    }
+
+    fn padding(&self) -> iced::Padding {
+        iced::Padding {
+            top: self.top_padding,
+            right: self.side_padding,
+            bottom: self.bottom_padding,
+            left: self.side_padding,
+        }
+    }
+}
 
 fn fmt_position(transport: Option<&TransportStatus>) -> String {
     match transport {
@@ -2307,6 +2377,10 @@ fn fmt_duration_ms(d: Duration) -> String {
         (ms % 60000) / 1000,
         (ms % 1000) / 10
     )
+}
+
+fn lerp(min: f32, max: f32, t: f32) -> f32 {
+    min + (max - min) * t
 }
 
 // ---------------------------------------------------------------------------

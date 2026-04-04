@@ -151,14 +151,6 @@ pub fn art_placeholder(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-/// Accent-tinted fill for the loop region overlay bar.
-pub fn loop_region_fill(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color { a: 0.45, ..ACCENT })),
-        ..Default::default()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Button styles
 // ---------------------------------------------------------------------------

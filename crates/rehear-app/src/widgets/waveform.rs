@@ -92,7 +92,6 @@ const BAR_LINE: Color = Color {
     a: 0.20,
 };
 
-const DETAIL_HEIGHT: f32 = 96.0;
 const OVERVIEW_HEIGHT: f32 = 24.0;
 
 // Minimum pixels-per-beat below which the beat grid is hidden.
@@ -141,7 +140,7 @@ pub fn detail<M: Clone + 'static>(
         scrub_end_msg,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(DETAIL_HEIGHT))
+    .height(Length::Fill)
     .into()
 }
 
