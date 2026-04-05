@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::audio::decoder::{DecodedAudio, decode_file};
 use crate::audio::output::AudioOutput;
-use crate::dsp::click::generate_clicks;
+use crate::dsp::analysis::TempoSection;
+use crate::dsp::click::{generate_click_track, generate_click_track_for_sections, generate_clicks};
 use crate::dsp::stretch::semitones_to_ratio;
 use crate::transport::{EngineCommand, LoadedPayload, LoopRegion, PlaybackState, TransportStatus};
 
@@ -93,8 +94,14 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     let mut count_in_on_loop: bool = false;
     let mut count_in_bpm: f64 = 0.0;
     let mut count_in_beats_per_bar: u8 = 4;
+    let mut count_in_beat_offset_secs: f64 = 0.0;
+    let mut count_in_downbeat_phase: u8 = 0;
+    let mut count_in_tempo_sections: Arc<Vec<TempoSection>> = Arc::new(Vec::new());
+    let mut metronome_enabled: bool = false;
     // Active click-track output; None when no count-in is playing.
     let mut count_in_output: Option<AudioOutput> = None;
+    // Active synchronized metronome output.
+    let mut metronome_output: Option<AudioOutput> = None;
     // When true a count-in just finished and main playback should start.
     let mut count_in_pending_play: bool = false;
     let mut last_status_log = Instant::now();
@@ -122,7 +129,12 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                         &mut count_in_on_loop,
                         &mut count_in_bpm,
                         &mut count_in_beats_per_bar,
+                        &mut count_in_beat_offset_secs,
+                        &mut count_in_downbeat_phase,
+                        &mut count_in_tempo_sections,
+                        &mut metronome_enabled,
                         &mut count_in_output,
+                        &mut metronome_output,
                         &mut count_in_pending_play,
                         &mut in_stem_mode,
                         &mut original_audio,
@@ -146,6 +158,18 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                     count_in_pending_play = false;
                     if let Some(ref ao) = output {
                         ao.play();
+                        sync_metronome_playback(
+                            &mut metronome_output,
+                            metronome_enabled,
+                            Some(ao),
+                            count_in_bpm,
+                            count_in_beats_per_bar,
+                            count_in_beat_offset_secs,
+                            count_in_downbeat_phase,
+                            count_in_tempo_sections.as_ref(),
+                            tempo_ratio,
+                            duration,
+                        );
                         info!("count-in finished, starting playback");
                     }
                 }
@@ -154,6 +178,18 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                 count_in_pending_play = false;
                 if let Some(ref ao) = output {
                     ao.play();
+                    sync_metronome_playback(
+                        &mut metronome_output,
+                        metronome_enabled,
+                        Some(ao),
+                        count_in_bpm,
+                        count_in_beats_per_bar,
+                        count_in_beat_offset_secs,
+                        count_in_downbeat_phase,
+                        count_in_tempo_sections.as_ref(),
+                        tempo_ratio,
+                        duration,
+                    );
                 }
             }
         }
@@ -193,11 +229,35 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                             if let Some(ref ao) = output {
                                 ao.play();
                             }
+                            sync_metronome_playback(
+                                &mut metronome_output,
+                                metronome_enabled,
+                                output.as_ref(),
+                                count_in_bpm,
+                                count_in_beats_per_bar,
+                                count_in_beat_offset_secs,
+                                count_in_downbeat_phase,
+                                count_in_tempo_sections.as_ref(),
+                                tempo_ratio,
+                                duration,
+                            );
                             info!("loop restarted");
                         }
                     } else {
                         if let Some(ref ao) = output {
                             ao.play();
+                            sync_metronome_playback(
+                                &mut metronome_output,
+                                metronome_enabled,
+                                Some(ao),
+                                count_in_bpm,
+                                count_in_beats_per_bar,
+                                count_in_beat_offset_secs,
+                                count_in_downbeat_phase,
+                                count_in_tempo_sections.as_ref(),
+                                tempo_ratio,
+                                duration,
+                            );
                             info!("loop restarted");
                         }
                     }
@@ -265,7 +325,12 @@ fn handle_command(
     count_in_on_loop: &mut bool,
     count_in_bpm: &mut f64,
     count_in_beats_per_bar: &mut u8,
+    count_in_beat_offset_secs: &mut f64,
+    count_in_downbeat_phase: &mut u8,
+    count_in_tempo_sections: &mut Arc<Vec<TempoSection>>,
+    metronome_enabled: &mut bool,
     count_in_output: &mut Option<AudioOutput>,
+    metronome_output: &mut Option<AudioOutput>,
     count_in_pending_play: &mut bool,
     in_stem_mode: &mut bool,
     original_audio: &mut Option<DecodedAudio>,
@@ -275,6 +340,7 @@ fn handle_command(
     match cmd {
         EngineCommand::LoadFile(path) => {
             *output = None;
+            *metronome_output = None;
             *original_audio = None;
             *in_stem_mode = false;
             *state = PlaybackState::Stopped;
@@ -331,10 +397,34 @@ fn handle_command(
                         );
                     } else {
                         output.as_ref().unwrap().play();
+                        sync_metronome_playback(
+                            metronome_output,
+                            *metronome_enabled,
+                            output.as_ref(),
+                            *count_in_bpm,
+                            *count_in_beats_per_bar,
+                            *count_in_beat_offset_secs,
+                            *count_in_downbeat_phase,
+                            count_in_tempo_sections.as_ref(),
+                            *tempo_ratio,
+                            *duration,
+                        );
                         info!("playback started");
                     }
                 } else {
                     output.as_ref().unwrap().play();
+                    sync_metronome_playback(
+                        metronome_output,
+                        *metronome_enabled,
+                        output.as_ref(),
+                        *count_in_bpm,
+                        *count_in_beats_per_bar,
+                        *count_in_beat_offset_secs,
+                        *count_in_downbeat_phase,
+                        count_in_tempo_sections.as_ref(),
+                        *tempo_ratio,
+                        *duration,
+                    );
                     info!("playback started");
                 }
             }
@@ -344,6 +434,9 @@ fn handle_command(
         EngineCommand::Pause => {
             *count_in_output = None;
             *count_in_pending_play = false;
+            if let Some(mo) = metronome_output.as_ref() {
+                mo.pause();
+            }
             if let Some(ao) = output {
                 ao.pause();
                 *state = PlaybackState::Paused;
@@ -355,6 +448,9 @@ fn handle_command(
         EngineCommand::Stop => {
             *count_in_output = None;
             *count_in_pending_play = false;
+            if let Some(mo) = metronome_output.as_ref() {
+                mo.stop();
+            }
             if let Some(ao) = output {
                 ao.stop();
                 *state = PlaybackState::Stopped;
@@ -366,6 +462,9 @@ fn handle_command(
         EngineCommand::Seek(pos) => {
             if let Some(ao) = output {
                 ao.seek(pos);
+                if let Some(mo) = metronome_output.as_ref() {
+                    mo.seek(pos);
+                }
                 debug!(pos = ?pos, "seek");
             }
         }
@@ -384,6 +483,9 @@ fn handle_command(
             info!(ratio, "tempo ratio updated");
             if let Some(ao) = output {
                 ao.set_time_ratio(ratio);
+            }
+            if let Some(mo) = metronome_output.as_ref() {
+                mo.set_time_ratio(ratio);
             }
         }
 
@@ -419,12 +521,43 @@ fn handle_command(
             on_loop,
             bpm,
             beats_per_bar,
+            beat_offset_secs,
+            downbeat_phase,
+            tempo_sections,
+            metronome_enabled: next_metronome_enabled,
         } => {
             *count_in_bars = bars;
             *count_in_on_loop = on_loop;
             *count_in_bpm = bpm;
             *count_in_beats_per_bar = beats_per_bar;
-            debug!(bars, on_loop, bpm, beats_per_bar, "count-in configured");
+            *count_in_beat_offset_secs = beat_offset_secs;
+            *count_in_downbeat_phase = downbeat_phase;
+            *count_in_tempo_sections = tempo_sections;
+            *metronome_enabled = next_metronome_enabled;
+            if !*metronome_enabled || bpm <= 0.0 {
+                *metronome_output = None;
+            } else if *state == PlaybackState::Playing && !*count_in_pending_play {
+                sync_metronome_playback(
+                    metronome_output,
+                    *metronome_enabled,
+                    output.as_ref(),
+                    *count_in_bpm,
+                    *count_in_beats_per_bar,
+                    *count_in_beat_offset_secs,
+                    *count_in_downbeat_phase,
+                    count_in_tempo_sections.as_ref(),
+                    *tempo_ratio,
+                    *duration,
+                );
+            }
+            debug!(
+                bars,
+                on_loop,
+                bpm,
+                beats_per_bar,
+                metronome_enabled = *metronome_enabled,
+                "count-in configured"
+            );
         }
 
         // -- Stem commands --------------------------------------------------
@@ -458,6 +591,18 @@ fn handle_command(
                                 ao.play();
                             }
                             *output = Some(ao);
+                            sync_metronome_playback(
+                                metronome_output,
+                                *metronome_enabled,
+                                output.as_ref(),
+                                *count_in_bpm,
+                                *count_in_beats_per_bar,
+                                *count_in_beat_offset_secs,
+                                *count_in_downbeat_phase,
+                                count_in_tempo_sections.as_ref(),
+                                *tempo_ratio,
+                                *duration,
+                            );
                             *in_stem_mode = true;
                             info!("switched to stem mixing mode");
                         }
@@ -498,6 +643,18 @@ fn handle_command(
                             ao.play();
                         }
                         *output = Some(ao);
+                        sync_metronome_playback(
+                            metronome_output,
+                            *metronome_enabled,
+                            output.as_ref(),
+                            *count_in_bpm,
+                            *count_in_beats_per_bar,
+                            *count_in_beat_offset_secs,
+                            *count_in_downbeat_phase,
+                            count_in_tempo_sections.as_ref(),
+                            *tempo_ratio,
+                            *duration,
+                        );
                         *in_stem_mode = false;
                         info!("switched back to original audio");
                     }
@@ -544,5 +701,102 @@ fn start_count_in(bpm: f64, bars: u8, beats_per_bar: u8) -> Option<AudioOutput> 
             error!(err = %e, "failed to open count-in audio output");
             None
         }
+    }
+}
+
+fn start_metronome(
+    bpm: f64,
+    beats_per_bar: u8,
+    beat_offset_secs: f64,
+    downbeat_phase: u8,
+    tempo_sections: &[TempoSection],
+    duration: Duration,
+) -> Option<AudioOutput> {
+    const CLICK_SR: u32 = 44100;
+    if bpm <= 0.0 || beats_per_bar == 0 || duration.is_zero() {
+        return None;
+    }
+
+    let click_samples = if tempo_sections.is_empty() {
+        generate_click_track(
+            duration.as_secs_f64(),
+            bpm,
+            beats_per_bar,
+            CLICK_SR,
+            beat_offset_secs,
+            downbeat_phase,
+        )
+    } else {
+        generate_click_track_for_sections(
+            duration.as_secs_f64(),
+            tempo_sections,
+            beats_per_bar,
+            CLICK_SR,
+            beat_offset_secs,
+            downbeat_phase,
+        )
+    };
+    if click_samples.is_empty() {
+        return None;
+    }
+
+    let total_frames = click_samples.len();
+    let click_duration = Duration::from_secs_f64(total_frames as f64 / CLICK_SR as f64);
+    let waveform_samples = Arc::new(click_samples.clone());
+    let audio = DecodedAudio {
+        samples: Arc::new(click_samples),
+        waveform_samples,
+        sample_rate: CLICK_SR,
+        channels: 1,
+        duration: click_duration,
+        peaks: vec![],
+    };
+
+    match AudioOutput::new(&audio) {
+        Ok(ao) => Some(ao),
+        Err(e) => {
+            error!(err = %e, "failed to open metronome audio output");
+            None
+        }
+    }
+}
+
+fn sync_metronome_playback(
+    metronome_output: &mut Option<AudioOutput>,
+    metronome_enabled: bool,
+    output: Option<&AudioOutput>,
+    bpm: f64,
+    beats_per_bar: u8,
+    beat_offset_secs: f64,
+    downbeat_phase: u8,
+    tempo_sections: &[TempoSection],
+    tempo_ratio: f64,
+    duration: Duration,
+) {
+    if !metronome_enabled || bpm <= 0.0 || beats_per_bar == 0 || duration.is_zero() {
+        *metronome_output = None;
+        return;
+    }
+
+    let Some(main) = output else {
+        *metronome_output = None;
+        return;
+    };
+
+    if metronome_output.is_none() {
+        *metronome_output = start_metronome(
+            bpm,
+            beats_per_bar,
+            beat_offset_secs,
+            downbeat_phase,
+            tempo_sections,
+            duration,
+        );
+    }
+
+    if let Some(mo) = metronome_output.as_ref() {
+        mo.set_time_ratio(tempo_ratio);
+        mo.seek(main.position());
+        mo.play();
     }
 }

@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::dsp::analysis::TempoSection;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Playing,
@@ -66,6 +68,12 @@ pub enum EngineCommand {
         on_loop: bool,
         bpm: f64,
         beats_per_bar: u8,
+        beat_offset_secs: f64,
+        downbeat_phase: u8,
+        /// Tempo sections for section-aware constant-BPM metronome generation.
+        /// Empty = single constant BPM throughout.
+        tempo_sections: Arc<Vec<TempoSection>>,
+        metronome_enabled: bool,
     },
 
     // -- Stem mixing --------------------------------------------------------

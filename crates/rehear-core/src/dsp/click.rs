@@ -64,6 +64,182 @@ pub fn generate_clicks(bpm: f64, bars: u8, beats_per_bar: u8, sample_rate: u32) 
     out
 }
 
+/// Generate a click track aligned to an existing song timeline.
+///
+/// `beat_offset_secs` is the time of beat index 0 relative to track start.
+/// `downbeat_phase` indicates which beat index modulo `beats_per_bar` should
+/// be accented as the bar start.
+pub fn generate_click_track(
+    total_duration_secs: f64,
+    bpm: f64,
+    beats_per_bar: u8,
+    sample_rate: u32,
+    beat_offset_secs: f64,
+    downbeat_phase: u8,
+) -> Vec<f32> {
+    if total_duration_secs <= 0.0 || bpm <= 0.0 || beats_per_bar == 0 {
+        return Vec::new();
+    }
+
+    let sr = sample_rate as f64;
+    let beat_samples = (sr * 60.0 / bpm).round() as usize;
+    let click_len = (sr * CLICK_DUR as f64).round() as usize;
+    let total_samples = (total_duration_secs * sr).ceil().max(1.0) as usize;
+    let start_sample = (beat_offset_secs.max(0.0) * sr).round() as usize;
+    let beats_per_bar = beats_per_bar as usize;
+    let downbeat_phase = downbeat_phase as usize % beats_per_bar;
+
+    let mut out = vec![0.0f32; total_samples];
+    let mut beat_idx = 0usize;
+    let mut click_start = start_sample;
+
+    while click_start < total_samples {
+        let is_downbeat = (beat_idx + beats_per_bar - downbeat_phase) % beats_per_bar == 0;
+        let freq = if is_downbeat {
+            DOWNBEAT_FREQ
+        } else {
+            BEAT_FREQ
+        };
+        let amp = if is_downbeat { DOWNBEAT_AMP } else { BEAT_AMP };
+
+        let end = (click_start + click_len).min(total_samples);
+        for i in 0..(end - click_start) {
+            let t = i as f32 / sample_rate as f32;
+            let env = (-t / DECAY_TAU).exp();
+            out[click_start + i] += amp * env * (2.0 * PI * freq * t).sin();
+        }
+
+        beat_idx += 1;
+        click_start = start_sample + beat_idx * beat_samples;
+    }
+
+    out
+}
+
+/// Generate a click track from explicit beat and downbeat event times.
+///
+/// Event times are expressed in source-track seconds. This supports tempo drift
+/// and local tempo changes as long as the beat tracker emits those events.
+pub fn generate_click_track_from_events(
+    total_duration_secs: f64,
+    sample_rate: u32,
+    beat_times: &[f64],
+    downbeat_times: &[f64],
+) -> Vec<f32> {
+    if total_duration_secs <= 0.0 || sample_rate == 0 || beat_times.is_empty() {
+        return Vec::new();
+    }
+
+    let sr = sample_rate as f64;
+    let click_len = (sr * CLICK_DUR as f64).round() as usize;
+    let total_samples = (total_duration_secs * sr).ceil().max(1.0) as usize;
+    let mut out = vec![0.0f32; total_samples];
+    let tolerance_secs = estimated_event_tolerance(beat_times);
+
+    for &beat_time in beat_times {
+        if !(0.0..=total_duration_secs).contains(&beat_time) {
+            continue;
+        }
+        let is_downbeat = downbeat_times
+            .iter()
+            .any(|&downbeat| (downbeat - beat_time).abs() <= tolerance_secs);
+        let freq = if is_downbeat {
+            DOWNBEAT_FREQ
+        } else {
+            BEAT_FREQ
+        };
+        let amp = if is_downbeat { DOWNBEAT_AMP } else { BEAT_AMP };
+        let start = (beat_time * sr).round() as usize;
+        let end = (start + click_len).min(total_samples);
+        for i in 0..(end.saturating_sub(start)) {
+            let t = i as f32 / sample_rate as f32;
+            let env = (-t / DECAY_TAU).exp();
+            out[start + i] += amp * env * (2.0 * PI * freq * t).sin();
+        }
+    }
+
+    out
+}
+
+/// Generate a click track for a multi-section song where each section has its
+/// own constant BPM.  Beats are timed from `section.start_secs` at `section.bpm`
+/// and downbeat accents continue unbroken across section boundaries.
+///
+/// Falls back to `generate_click_track` when `sections` is empty.
+pub fn generate_click_track_for_sections(
+    total_duration_secs: f64,
+    sections: &[crate::dsp::analysis::TempoSection],
+    beats_per_bar: u8,
+    sample_rate: u32,
+    beat_offset_secs: f64,
+    downbeat_phase: u8,
+) -> Vec<f32> {
+    if total_duration_secs <= 0.0 || beats_per_bar == 0 {
+        return Vec::new();
+    }
+    if sections.is_empty() {
+        return generate_click_track(
+            total_duration_secs,
+            0.0, // no BPM hint; caller should supply a non-empty sections slice
+            beats_per_bar,
+            sample_rate,
+            beat_offset_secs,
+            downbeat_phase,
+        );
+    }
+
+    let sr = sample_rate as f64;
+    let total_samples = (total_duration_secs * sr).ceil().max(1.0) as usize;
+    let click_len = (sr * CLICK_DUR as f64).round() as usize;
+    let bpb = beats_per_bar as usize;
+    let downbeat_phase = downbeat_phase as usize % bpb;
+    let mut out = vec![0.0f32; total_samples];
+    let mut global_beat_idx: usize = 0;
+
+    for section in sections {
+        if section.bpm <= 0.0 { continue; }
+        let beat_period = 60.0 / section.bpm;
+        let mut beat_time = section.start_secs;
+
+        while beat_time < section.end_secs.min(total_duration_secs) {
+            let sample_start = (beat_time * sr).round() as usize;
+            if sample_start >= total_samples { break; }
+
+            let is_downbeat = (global_beat_idx + bpb - downbeat_phase) % bpb == 0;
+            let (freq, amp) = if is_downbeat {
+                (DOWNBEAT_FREQ, DOWNBEAT_AMP)
+            } else {
+                (BEAT_FREQ, BEAT_AMP)
+            };
+            let end = (sample_start + click_len).min(total_samples);
+            for i in 0..(end - sample_start) {
+                let t = i as f32 / sample_rate as f32;
+                let env = (-t / DECAY_TAU).exp();
+                out[sample_start + i] += amp * env * (2.0 * PI * freq * t).sin();
+            }
+
+            global_beat_idx += 1;
+            beat_time += beat_period;
+        }
+    }
+
+    out
+}
+
+fn estimated_event_tolerance(beat_times: &[f64]) -> f64 {
+    let mut intervals: Vec<f64> = beat_times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|dt| *dt > 0.05 && *dt < 2.0)
+        .collect();
+    if intervals.is_empty() {
+        return 0.05;
+    }
+    intervals.sort_by(|a, b| a.total_cmp(b));
+    let median = intervals[intervals.len() / 2];
+    (median * 0.2).clamp(0.03, 0.12)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

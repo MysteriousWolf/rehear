@@ -24,6 +24,7 @@ lofty = "0.22"
 hound = "3"
 palette_extract = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+aubio = { version = "0.2.1", features = ["bindgen", "builtin", "static", "accelerate"] }
 
 [build-dependencies]
 pkg-config = "0.3"
