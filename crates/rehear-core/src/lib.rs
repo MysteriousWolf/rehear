@@ -5,10 +5,17 @@ pub mod music;
 pub mod source;
 pub mod transport;
 
-pub use dsp::analysis::analyze_bpm_from_path;
+pub use dsp::analysis::{
+    RhythmAnalysis, RhythmBackend, TempoSection, analyze_rhythm, analyze_rhythm_with_bpm,
+    detect_bpm, detect_tempo_sections, detect_tempo_sections_with_ratio,
+};
 pub use dsp::export::{
     CountInConfig as ExportCountInConfig, ExportConfig, ExportError,
     StemMixConfig as ExportStemMixConfig, export_track,
+};
+pub use dsp::python_analysis::{
+    analyze_rhythm_file, analyze_rhythm_file_with_bpm, analyze_rhythm_file_with_forced_backend,
+    check_python_packages, is_python_rhythm_available, scripts_project_dir,
 };
 pub use dsp::stems::{
     Stem, StemError, StemPaths, cached_stems, is_demucs_available, separate as separate_stems,

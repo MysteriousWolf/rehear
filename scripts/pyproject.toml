@@ -1,0 +1,20 @@
+[project]
+name = "rehear-analysis"
+version = "0.1.0"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "beat-this @ git+https://github.com/CPJKU/beat_this.git",
+    "soundfile",
+    "ruptures",
+]
+
+[project.optional-dependencies]
+madmom = ["madmom"]
+
+[tool.uv]
+# Virtual project -- not a package to be installed, just a dependency spec.
+package = false
+
+[tool.uv.extra-build-dependencies]
+# madmom 0.16.1 requires these at build time but does not declare them.
+madmom = ["Cython", "numpy", "scipy", "mido"]

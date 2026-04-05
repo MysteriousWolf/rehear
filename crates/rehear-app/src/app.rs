@@ -1,24 +1,31 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key as KbKey, Modifiers};
 use iced::widget::{
-    button, column, container, pick_list, responsive, row, scrollable, slider, svg, text,
-    text_input,
+    button, checkbox, column, container, opaque, pick_list, radio, responsive, row, scrollable,
+    slider, svg, text, text_input,
 };
 use iced::{Color, Element, Font, Length, Size, Subscription, Task};
 
-use crate::{icons, theme};
+use crate::{
+    config::{load_settings, save_settings, AnalysisSettings, AppSettings},
+    icons, theme,
+};
 use rehear_core::{
     ALL_KEYS, ALL_SCALES, AccentColors, Engine, EngineCommand, ExportConfig, ExportCountInConfig,
-    ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, Scale, SearchResult,
-    SpotifyCredentials, SpotifyTrackInfo, Stem, StemPaths, TrackMetadata, TransportStatus,
-    analyze_bpm_from_path, cached_stems, enrich_track, export_track, extract_accent_colors,
-    fetch_musicbrainz_art, fetch_youtube_thumbnail, is_demucs_available, read_local_metadata,
-    semitone_distance, separate_stems, source::youtube,
+    ExportStemMixConfig, Key, LoopRegion, MusicalKey, PlaybackState, RhythmAnalysis, RhythmBackend,
+    Scale, SearchResult, SpotifyCredentials, SpotifyTrackInfo, Stem, StemPaths, TempoSection,
+    TrackMetadata, TransportStatus, analyze_rhythm, analyze_rhythm_file,
+    analyze_rhythm_file_with_bpm, analyze_rhythm_file_with_forced_backend,
+    analyze_rhythm_with_bpm, cached_stems, enrich_track,
+    export_track, extract_accent_colors, fetch_musicbrainz_art, fetch_youtube_thumbnail,
+    check_python_packages, is_demucs_available, is_python_rhythm_available, read_local_metadata,
+    scripts_project_dir, semitone_distance,
+    separate_stems, source::youtube,
 };
 use tracing::{debug, info};
 
@@ -33,6 +40,37 @@ const MAX_TRANSPORT_HEIGHT: f32 = 50.0;
 const MIN_CONTROLS_HEIGHT: f32 = 116.0;
 const MAX_CONTROLS_HEIGHT: f32 = 140.0;
 const ACCENT_TRANSITION_DURATION: Duration = Duration::from_millis(300);
+
+// ---------------------------------------------------------------------------
+// Analysis backend selection
+// ---------------------------------------------------------------------------
+
+/// The BPM detection backend the user has selected.
+/// Stored as a string in settings.toml; this enum is the in-memory form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisBackend {
+    /// Beat This! Python library (uses madmom for DBN automatically when installed).
+    BeatThis,
+    /// Pure Rust native fallback.
+    Native,
+}
+
+impl AnalysisBackend {
+    pub fn from_settings_str(s: &str) -> Self {
+        match s {
+            "beat-this" => Self::BeatThis,
+            "native" => Self::Native,
+            _ => Self::BeatThis,
+        }
+    }
+
+    pub fn to_settings_str(self) -> &'static str {
+        match self {
+            Self::BeatThis => "beat-this",
+            Self::Native => "native",
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // App state
@@ -68,6 +106,7 @@ pub struct Rehear {
     /// BPM detected by analysis or manually set via tap tempo.
     detected_bpm: Option<f64>,
     detecting_bpm: bool,
+    rhythm_backend: Option<RhythmBackend>,
     /// User's desired playback BPM (derived from target_bpm_str).
     target_bpm: Option<f64>,
     /// Raw text in the target BPM input box.
@@ -83,7 +122,9 @@ pub struct Rehear {
 
     // Count-in
     count_in_enabled: bool,
+    count_in_on_loop: bool,
     count_in_bars: u8,
+    metronome_enabled: bool,
 
     /// Normalized playback position in [0.0, 1.0].
     playback_pos: f64,
@@ -97,6 +138,7 @@ pub struct Rehear {
     peaks: Option<Arc<Vec<(f32, f32)>>>,
     /// Mono audio samples used for high-detail waveform rendering.
     waveform_samples: Option<Arc<Vec<f32>>>,
+    waveform_sample_rate: u32,
     /// Time under the hover cursor; displayed below the waveform.
     waveform_hover: Option<Duration>,
     /// Shared hover position in track-normalized [0,1].
@@ -105,6 +147,21 @@ pub struct Rehear {
     waveform_zoom: f64,
     /// Normalised start offset of the detail view window [0.0, 1.0).
     waveform_offset: f64,
+    /// Detected beat origin in source-track seconds.
+    beat_grid_offset_secs: f64,
+    /// Beats per bar used to distinguish beat lines from bar lines.
+    beats_per_bar: u8,
+    /// Beat phase treated as the downbeat.
+    downbeat_phase: u8,
+    /// Explicit beat locations from the rhythm backend, in source-track seconds.
+    beat_times: Arc<Vec<f64>>,
+    /// Explicit downbeat locations from the rhythm backend, in source-track seconds.
+    downbeat_times: Arc<Vec<f64>>,
+    /// Passages with significantly different tempos (empty when tempo is constant).
+    tempo_sections: Arc<Vec<TempoSection>>,
+    /// Index of the tempo section currently under the playback position.
+    /// Updated in StatusTick; used to trigger ratio updates at section boundaries.
+    current_section_idx: Option<usize>,
     /// True while the user is dragging to scrub.
     scrubbing: bool,
     /// Transport state before scrub started -- used to decide whether to resume.
@@ -136,6 +193,28 @@ pub struct Rehear {
     // Stem separation (demucs)
     /// Whether `python3 -m demucs` is available on this system.
     demucs_available: bool,
+    /// Whether the Python rhythm-analysis worker is available on this system.
+    python_rhythm_available: bool,
+    /// True while beat-this / ruptures are being installed.
+    python_deps_installing: bool,
+    /// Show the install modal (pre-install, installing, or post-install phases).
+    show_python_install_modal: bool,
+    /// Pre-install package status: (name, is_already_installed).
+    python_package_status: Vec<(String, bool)>,
+    /// Whether to include madmom (optional DBN post-processor) in the install.
+    install_madmom: bool,
+    /// True when the "re-run detection" backend picker modal is open.
+    show_redetect_modal: bool,
+    /// Package availability snapshot taken when the re-detect modal is opened.
+    redetect_package_cache: Vec<(String, bool)>,
+    /// User's preferred BPM detection backend; persisted to settings.toml.
+    preferred_backend: AnalysisBackend,
+    /// Live log lines written by the install task; polled in StatusTick.
+    python_install_log: Arc<Mutex<Vec<String>>>,
+    /// Snapshot of the install log for rendering (updated in StatusTick).
+    python_install_log_snapshot: Vec<String>,
+    /// None = not run, Some(true) = success, Some(false) = failed.
+    python_install_result: Option<bool>,
     /// True while a demucs separation subprocess is running.
     separating: bool,
     /// Progress in [0.0, 1.0]; updated from a shared atomic polled in StatusTick.
@@ -221,7 +300,8 @@ pub enum Message {
 
     // Tempo controls
     SetTempoRatio(f64),
-    BpmDetected(Option<f64>),
+    RhythmAnalyzed(Option<RhythmAnalysis>),
+    AdjustDetectedTempo(f64),
     TargetBpmChanged(String),
     TapTempo,
 
@@ -232,7 +312,9 @@ pub enum Message {
     SetLoopDelay(u32),
     ClearLoop,
     ToggleCountIn,
+    ToggleCountInOnLoop,
     SetCountInBars(u8),
+    ToggleMetronome,
 
     // Waveform widget
     /// Seek to normalised [0,1] position (from overview click).
@@ -305,6 +387,24 @@ pub enum Message {
     /// No-op: used to satisfy type system when a widget callback must exist
     /// but should do nothing (e.g., disabled sliders when no track is loaded).
     Noop,
+    /// User confirmed install of Python rhythm deps from the startup modal.
+    PythonInstallConfirmed,
+    /// User dismissed the Python install modal without installing.
+    PythonInstallDismissed,
+    /// Result of background pip install attempt for Python rhythm backends.
+    PythonDepsInstalled(bool),
+    /// User clicks Close after install finishes.
+    PythonInstallClosed,
+    /// Toggle the optional madmom install checkbox.
+    ToggleMadmomInstall(bool),
+    /// Open the re-run detection popup.
+    ShowRedetectModal,
+    /// Close the re-run detection popup without re-analyzing.
+    DismissRedetectModal,
+    /// User changed the preferred backend radio button; persists immediately.
+    SetPreferredBackend(AnalysisBackend),
+    /// Re-run rhythm detection using the current preferred backend.
+    RedetectWithPreferred,
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +419,20 @@ impl Rehear {
 
         let spotify_creds = crate::config::load_spotify_credentials();
         let demucs_available = is_demucs_available();
+        let python_rhythm_available = is_python_rhythm_available();
+        let has_python_installer = detect_python_installer();
+        let force_reinstall = std::env::var("REHEAR_FORCE_REINSTALL").is_ok();
+        // Always check package status when forcing reinstall; otherwise only when not ready.
+        let python_package_status = if !python_rhythm_available || force_reinstall {
+            check_python_packages()
+        } else {
+            Vec::new()
+        };
+        let settings = load_settings();
+        let preferred_backend = settings.analysis.preferred_backend
+            .as_deref()
+            .map(AnalysisBackend::from_settings_str)
+            .unwrap_or(AnalysisBackend::BeatThis);
         let engine = Engine::new();
         let state = Self {
             engine,
@@ -339,6 +453,7 @@ impl Rehear {
             tempo_ratio: 1.0,
             detected_bpm: None,
             detecting_bpm: false,
+            rhythm_backend: None,
             target_bpm: None,
             target_bpm_str: String::new(),
             tap_times: Vec::new(),
@@ -347,15 +462,25 @@ impl Rehear {
             loop_out: None,
             loop_delay_ms: 0,
             count_in_enabled: false,
+            count_in_on_loop: false,
             count_in_bars: 1,
+            metronome_enabled: false,
             playback_pos: 0.0,
             transport: None,
             peaks: None,
             waveform_samples: None,
+            waveform_sample_rate: 0,
             waveform_hover: None,
             waveform_hover_norm: None,
             waveform_zoom: 1.0,
             waveform_offset: 0.0,
+            beat_grid_offset_secs: 0.0,
+            beats_per_bar: 4,
+            downbeat_phase: 0,
+            beat_times: Arc::new(Vec::new()),
+            downbeat_times: Arc::new(Vec::new()),
+            tempo_sections: Arc::new(Vec::new()),
+            current_section_idx: None,
             scrubbing: false,
             was_playing_before_scrub: false,
             track_metadata: None,
@@ -372,6 +497,17 @@ impl Rehear {
             source_key_from_spotify: false,
             bpm_from_spotify: false,
             demucs_available,
+            python_rhythm_available,
+            python_deps_installing: false,
+            show_python_install_modal: (!python_rhythm_available || force_reinstall) && has_python_installer.is_some(),
+            python_package_status,
+            install_madmom: true,
+            show_redetect_modal: false,
+            redetect_package_cache: Vec::new(),
+            preferred_backend,
+            python_install_log: Arc::new(Mutex::new(Vec::new())),
+            python_install_log_snapshot: Vec::new(),
+            python_install_result: None,
             separating: false,
             separation_progress: 0.0,
             separation_progress_atomic: None,
@@ -386,6 +522,7 @@ impl Rehear {
             export_repetitions: 10,
             playback_time_display: PlaybackTimeDisplay::Total,
         };
+
         (state, Task::none())
     }
 
@@ -441,10 +578,19 @@ impl Rehear {
                 self.playback_pos = 0.0;
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
+                self.rhythm_backend = None;
                 self.peaks = None;
                 self.waveform_samples = None;
+                self.waveform_sample_rate = 0;
                 self.waveform_zoom = 1.0;
                 self.waveform_offset = 0.0;
+                self.beat_grid_offset_secs = 0.0;
+                self.beats_per_bar = 4;
+                self.downbeat_phase = 0;
+                self.beat_times = Arc::new(Vec::new());
+                self.downbeat_times = Arc::new(Vec::new());
+                self.tempo_sections = Arc::new(Vec::new());
+                self.current_section_idx = None;
                 self.waveform_hover = None;
                 self.waveform_hover_norm = None;
                 self.track_metadata = None;
@@ -484,7 +630,7 @@ impl Rehear {
 
             // -- 30 Hz status drain -----------------------------------------
             Message::StatusTick => {
-                let mut bpm_task: Option<Task<Message>> = None;
+                let mut rhythm_task: Option<Task<Message>> = None;
                 self.tick_accent_transition();
 
                 for status in self.engine.drain_status() {
@@ -492,28 +638,43 @@ impl Rehear {
                     if let Some(loaded) = &status.loaded {
                         self.peaks = Some(Arc::clone(&loaded.peaks));
                         self.waveform_samples = Some(Arc::clone(&loaded.waveform_samples));
+                        self.waveform_sample_rate = loaded.sample_rate;
                         self.loading = false;
                         let secs = status.duration.as_secs();
                         info!(
                             duration = format!("{}:{:02}", secs / 60, secs % 60),
                             "track ready"
                         );
-                        if bpm_task.is_none() {
-                            if let Some(path) = self.current_path.clone() {
-                                self.detecting_bpm = true;
-                                self.detected_bpm = None;
-                                bpm_task = Some(Task::perform(
-                                    async move {
-                                        tokio::task::spawn_blocking(move || {
-                                            analyze_bpm_from_path(&path)
-                                        })
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                    },
-                                    Message::BpmDetected,
-                                ));
-                            }
+                        if rhythm_task.is_none() {
+                            self.detecting_bpm = true;
+                            self.detected_bpm = None;
+                            self.rhythm_backend = None;
+                            let mono_samples = Arc::clone(&loaded.waveform_samples);
+                            let sample_rate = loaded.sample_rate;
+                            let current_path = self.current_path.clone();
+                            let beats_per_bar_hint = Some(self.beats_per_bar.max(1));
+                            rhythm_task = Some(Task::perform(
+                                async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        current_path
+                                            .as_deref()
+                                            .and_then(|path| {
+                                                analyze_rhythm_file(path, beats_per_bar_hint)
+                                            })
+                                            .or_else(|| {
+                                                analyze_rhythm(
+                                                    mono_samples.as_slice(),
+                                                    sample_rate,
+                                                    beats_per_bar_hint,
+                                                )
+                                            })
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                },
+                                Message::RhythmAnalyzed,
+                            ));
                         }
                     }
 
@@ -543,6 +704,24 @@ impl Rehear {
                     }
                 }
 
+                // When a target BPM is set and tempo sections exist, reapply the
+                // tempo ratio whenever playback crosses a section boundary.
+                if self.target_bpm.is_some() && !self.tempo_sections.is_empty() {
+                    let new_idx = self.section_idx_at_pos();
+                    if new_idx != self.current_section_idx {
+                        self.current_section_idx = new_idx;
+                        self.apply_bpm_ratio();
+                        self.sync_count_in();
+                    }
+                }
+
+                // Poll install log lines while a Python install is in progress.
+                if self.python_deps_installing {
+                    if let Ok(l) = self.python_install_log.lock() {
+                        self.python_install_log_snapshot = l.clone();
+                    }
+                }
+
                 let is_playing = self
                     .transport
                     .as_ref()
@@ -559,7 +738,7 @@ impl Rehear {
                     }
                 }
 
-                if let Some(task) = bpm_task {
+                if let Some(task) = rhythm_task {
                     return task;
                 }
             }
@@ -667,10 +846,19 @@ impl Rehear {
                 self.playback_pos = 0.0;
                 self.detected_bpm = None;
                 self.detecting_bpm = false;
+                self.rhythm_backend = None;
                 self.peaks = None;
                 self.waveform_samples = None;
+                self.waveform_sample_rate = 0;
                 self.waveform_zoom = 1.0;
                 self.waveform_offset = 0.0;
+                self.beat_grid_offset_secs = 0.0;
+                self.beats_per_bar = 4;
+                self.downbeat_phase = 0;
+                self.beat_times = Arc::new(Vec::new());
+                self.downbeat_times = Arc::new(Vec::new());
+                self.tempo_sections = Arc::new(Vec::new());
+                self.current_section_idx = None;
                 self.waveform_hover = None;
                 self.waveform_hover_norm = None;
                 self.track_metadata = None;
@@ -752,17 +940,100 @@ impl Rehear {
                 self.engine.send(EngineCommand::SetTempoRatio(ratio));
             }
 
-            Message::BpmDetected(bpm) => {
+            Message::RhythmAnalyzed(analysis) => {
                 self.detecting_bpm = false;
-                self.detected_bpm = bpm;
-                match bpm {
-                    Some(b) => info!(bpm = b, "BPM detection complete"),
-                    None => info!("BPM detection returned no result"),
+                match analysis {
+                    Some(analysis) => {
+                        // When sections exist, use the first section's BPM as the primary
+                        // detected BPM -- it's more accurate than the global median average.
+                        self.detected_bpm = Some(
+                            analysis.tempo_sections.first()
+                                .map(|s| s.bpm)
+                                .unwrap_or(analysis.bpm)
+                        );
+                        self.rhythm_backend = Some(analysis.backend);
+                        self.beat_grid_offset_secs = analysis.beat_offset_secs;
+                        self.beats_per_bar = analysis.beats_per_bar.max(1);
+                        self.downbeat_phase = analysis
+                            .downbeat_phase
+                            .min(self.beats_per_bar.saturating_sub(1));
+                        self.beat_times = Arc::new(analysis.beat_times.clone());
+                        self.downbeat_times = Arc::new(analysis.downbeat_times.clone());
+                        self.tempo_sections = Arc::new(analysis.tempo_sections.clone());
+                        self.current_section_idx = None;
+                        info!(
+                            bpm = analysis.bpm,
+                            beat_offset_secs = analysis.beat_offset_secs,
+                            beats_per_bar = analysis.beats_per_bar,
+                            downbeat_phase = analysis.downbeat_phase,
+                            tempo_section_count = analysis.tempo_sections.len(),
+                            "rhythm analysis complete"
+                        );
+                    }
+                    None => {
+                        self.detected_bpm = None;
+                        self.rhythm_backend = None;
+                        self.beat_grid_offset_secs = 0.0;
+                        self.downbeat_phase = 0;
+                        self.beat_times = Arc::new(Vec::new());
+                        self.downbeat_times = Arc::new(Vec::new());
+                        self.tempo_sections = Arc::new(Vec::new());
+                self.current_section_idx = None;
+                        info!("rhythm analysis returned no result");
+                    }
                 }
                 // If a target BPM was already set, apply the ratio now.
                 self.apply_bpm_ratio();
                 // Push updated BPM to engine for count-in.
                 self.sync_count_in();
+            }
+
+            Message::AdjustDetectedTempo(multiplier) => {
+                if let Some(bpm) = self.detected_bpm {
+                    let adjusted = (bpm * multiplier).clamp(20.0, 400.0);
+                    self.bpm_from_spotify = false;
+                    if let Some(path) = self.current_path.clone() {
+                        let beats_per_bar_hint = Some(self.beats_per_bar.max(1));
+                        return Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    analyze_rhythm_file_with_bpm(
+                                        &path,
+                                        adjusted,
+                                        beats_per_bar_hint,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            },
+                            Message::RhythmAnalyzed,
+                        );
+                    }
+                    if let Some(samples) = self.waveform_samples.clone() {
+                        let sample_rate = self.waveform_sample_rate;
+                        let beats_per_bar_hint = Some(self.beats_per_bar.max(1));
+                        return Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    analyze_rhythm_with_bpm(
+                                        samples.as_slice(),
+                                        sample_rate,
+                                        adjusted,
+                                        beats_per_bar_hint,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            },
+                            Message::RhythmAnalyzed,
+                        );
+                    }
+                    self.detected_bpm = Some((adjusted * 10.0).round() / 10.0);
+                    self.apply_bpm_ratio();
+                    self.sync_count_in();
+                }
             }
 
             Message::TargetBpmChanged(s) => {
@@ -842,9 +1113,19 @@ impl Rehear {
                 debug!(enabled = self.count_in_enabled, "count-in toggled");
                 self.sync_count_in();
             }
+            Message::ToggleCountInOnLoop => {
+                self.count_in_on_loop = !self.count_in_on_loop;
+                debug!(enabled = self.count_in_on_loop, "loop count-in toggled");
+                self.sync_count_in();
+            }
             Message::SetCountInBars(bars) => {
                 debug!(bars, "count-in bars changed");
                 self.count_in_bars = bars;
+                self.sync_count_in();
+            }
+            Message::ToggleMetronome => {
+                self.metronome_enabled = !self.metronome_enabled;
+                debug!(enabled = self.metronome_enabled, "metronome toggled");
                 self.sync_count_in();
             }
 
@@ -1032,6 +1313,12 @@ impl Rehear {
                             self.apply_bpm_ratio();
                             self.sync_count_in();
                         }
+                    }
+                    if let Some(time_signature) = track.time_signature {
+                        self.beats_per_bar = time_signature.clamp(1, 12);
+                        self.downbeat_phase = self
+                            .downbeat_phase
+                            .min(self.beats_per_bar.saturating_sub(1));
                     }
                 } else {
                     debug!("spotify: no match found");
@@ -1363,6 +1650,107 @@ impl Rehear {
             }
 
             Message::Noop => {}
+
+            Message::PythonInstallDismissed => {
+                self.show_python_install_modal = false;
+            }
+
+            Message::PythonInstallConfirmed => {
+                // Keep modal open -- it transitions to the progress phase.
+                self.python_deps_installing = true;
+                self.python_install_result = None;
+                if let Ok(mut l) = self.python_install_log.lock() {
+                    l.clear();
+                }
+                let log = Arc::clone(&self.python_install_log);
+                let install_madmom = self.install_madmom;
+                return Task::perform(
+                    tokio::task::spawn_blocking(move || {
+                        install_python_rhythm_deps(log, install_madmom)
+                    }),
+                    |result| Message::PythonDepsInstalled(result.unwrap_or(false)),
+                );
+            }
+
+            Message::ToggleMadmomInstall(val) => {
+                self.install_madmom = val;
+            }
+
+            Message::PythonDepsInstalled(ok) => {
+                self.python_deps_installing = false;
+                self.python_rhythm_available = ok || is_python_rhythm_available();
+                self.python_install_result = Some(self.python_rhythm_available);
+                // Flush final log snapshot.
+                if let Ok(l) = self.python_install_log.lock() {
+                    self.python_install_log_snapshot = l.clone();
+                }
+                if self.python_rhythm_available {
+                    info!("Python rhythm backend ready after install");
+                } else {
+                    info!("Python rhythm backend install did not succeed; using native fallback");
+                }
+            }
+
+            Message::PythonInstallClosed => {
+                self.show_python_install_modal = false;
+                self.python_install_result = None;
+            }
+
+            Message::ShowRedetectModal => {
+                self.redetect_package_cache = check_python_packages();
+                self.show_redetect_modal = true;
+            }
+
+            Message::DismissRedetectModal => {
+                self.show_redetect_modal = false;
+            }
+
+            Message::SetPreferredBackend(backend) => {
+                self.preferred_backend = backend;
+                save_settings(&AppSettings {
+                    analysis: AnalysisSettings {
+                        preferred_backend: Some(backend.to_settings_str().to_string()),
+                    },
+                });
+            }
+
+            Message::RedetectWithPreferred => {
+                self.show_redetect_modal = false;
+                if let Some(path) = self.current_path.clone() {
+                    self.detecting_bpm = true;
+                    self.detected_bpm = None;
+                    self.rhythm_backend = None;
+                    let beats_per_bar_hint = Some(self.beats_per_bar.max(1));
+                    let mono_samples = self.waveform_samples.clone();
+                    let sample_rate = self.waveform_sample_rate;
+                    let backend = self.preferred_backend;
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                match backend {
+                                    AnalysisBackend::Native => mono_samples.and_then(|s| {
+                                        analyze_rhythm(s.as_slice(), sample_rate, beats_per_bar_hint)
+                                    }),
+                                    AnalysisBackend::BeatThis => {
+                                        analyze_rhythm_file_with_forced_backend(
+                                            &path,
+                                            "beat-this",
+                                            beats_per_bar_hint,
+                                        )
+                                        .or_else(|| mono_samples.and_then(|s| {
+                                            analyze_rhythm(s.as_slice(), sample_rate, beats_per_bar_hint)
+                                        }))
+                                    }
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        Message::RhythmAnalyzed,
+                    );
+                }
+            }
         }
 
         Task::none()
@@ -1444,6 +1832,37 @@ impl Rehear {
         }
     }
 
+    /// Index of the tempo section containing the current playback position, if any.
+    fn section_idx_at_pos(&self) -> Option<usize> {
+        if self.tempo_sections.is_empty() {
+            return None;
+        }
+        let duration_secs = self.transport.as_ref()
+            .map(|t| t.duration.as_secs_f64())
+            .unwrap_or(0.0);
+        if duration_secs <= 0.0 {
+            return None;
+        }
+        let pos_secs = self.playback_pos * duration_secs;
+        self.tempo_sections
+            .iter()
+            .enumerate()
+            .find(|(_, s)| pos_secs >= s.start_secs && pos_secs < s.end_secs)
+            .map(|(i, _)| i)
+            // If past the last section boundary, clamp to last section.
+            .or(Some(self.tempo_sections.len() - 1))
+    }
+
+    /// BPM of the tempo section at the current playback position, falling back
+    /// to the global detected BPM when no sections are present.
+    fn effective_source_bpm(&self) -> Option<f64> {
+        if self.tempo_sections.is_empty() {
+            return self.detected_bpm;
+        }
+        let idx = self.section_idx_at_pos().unwrap_or(0);
+        self.tempo_sections.get(idx).map(|s| s.bpm).or(self.detected_bpm)
+    }
+
     /// Send current count-in configuration to the engine.
     fn sync_count_in(&self) {
         let bars = if self.count_in_enabled {
@@ -1451,18 +1870,23 @@ impl Rehear {
         } else {
             0
         };
-        let bpm = self.detected_bpm.unwrap_or(0.0);
+        let bpm = self.effective_source_bpm().unwrap_or(0.0);
         self.engine.send(EngineCommand::SetCountIn {
             bars,
-            on_loop: self.loop_enabled,
+            on_loop: self.loop_enabled && self.count_in_on_loop,
             bpm,
-            beats_per_bar: 4,
+            beats_per_bar: self.beats_per_bar.max(1),
+            beat_offset_secs: self.beat_grid_offset_secs,
+            downbeat_phase: self.downbeat_phase,
+            tempo_sections: Arc::clone(&self.tempo_sections),
+            metronome_enabled: self.metronome_enabled,
         });
     }
 
     /// If both detected and target BPM are set, compute and apply the tempo ratio.
+    /// Uses the current section's BPM as the source when tempo sections are present.
     fn apply_bpm_ratio(&mut self) {
-        if let (Some(src), Some(tgt)) = (self.detected_bpm, self.target_bpm) {
+        if let (Some(src), Some(tgt)) = (self.effective_source_bpm(), self.target_bpm) {
             if src > 0.0 {
                 let ratio = (tgt / src).clamp(0.25, 2.0);
                 debug!(src, tgt, ratio, "BPM ratio applied");
@@ -1485,7 +1909,11 @@ impl Rehear {
             .height(Length::Fill)
             .into();
 
-        if self.show_help {
+        if self.show_python_install_modal {
+            iced::widget::stack([main, self.build_python_install_modal()]).into()
+        } else if self.show_redetect_modal {
+            iced::widget::stack([main, self.build_redetect_modal()]).into()
+        } else if self.show_help {
             iced::widget::stack([main, self.build_help_overlay()]).into()
         } else {
             main
@@ -1664,6 +2092,12 @@ impl Rehear {
             self.waveform_offset,
             self.detected_bpm,
             self.tempo_ratio,
+            self.beat_grid_offset_secs,
+            self.beats_per_bar,
+            self.downbeat_phase,
+            self.beat_times.clone(),
+            self.downbeat_times.clone(),
+            self.tempo_sections.clone(),
             Message::WaveformSetLoopIn,
             Message::WaveformSetLoopOut,
             Message::WaveformHover,
@@ -1884,24 +2318,76 @@ impl Rehear {
         let detected_label = match (self.detecting_bpm, self.detected_bpm) {
             (true, _) => "Detecting...".into(),
             (false, Some(bpm)) if self.bpm_from_spotify => format!("{bpm:.1} BPM (Spotify)"),
+            (false, Some(_)) if self.tempo_sections.len() > 1 => {
+                // Show all section BPMs separated by " / ".
+                let all: Vec<String> = self.tempo_sections.iter()
+                    .map(|s| format!("{:.1}", s.bpm))
+                    .collect();
+                format!("{} BPM", all.join(" / "))
+            }
             (false, Some(bpm)) => format!("{bpm:.1} BPM"),
             (false, None) => "-- BPM".into(),
         };
-        let currently_label = self.detected_bpm.map(|src| {
+        let backend_label = if self.python_deps_installing {
+            Some("Installing Beat This!...")
+        } else {
+            match self.rhythm_backend {
+                Some(RhythmBackend::BeatThis) => Some("Backend: Beat This!"),
+                Some(RhythmBackend::BeatNet) => Some("Backend: BeatNet"),
+                Some(RhythmBackend::Native) if self.python_rhythm_available => {
+                    Some("Backend: Native fallback")
+                }
+                Some(RhythmBackend::Native) => Some("Backend: Native"),
+                None if self.python_rhythm_available => Some("Backend: Python auto"),
+                None => None,
+            }
+        };
+        let eff_bpm = self.effective_source_bpm();
+        let currently_label = eff_bpm.map(|src| {
             let playing_bpm = (src * self.tempo_ratio * 10.0).round() / 10.0;
             format!("Playing: {playing_bpm:.1} BPM")
         });
         let tempo_pct = (self.tempo_ratio * 100.0).round() as u32;
-        let derived_ratio_label = match (self.detected_bpm, self.target_bpm) {
+        let derived_ratio_label = match (eff_bpm, self.target_bpm) {
             (Some(src), Some(tgt)) if src > 0.0 => {
                 format!("{:.2}x", (tgt / src).clamp(0.25, 2.0))
             }
             _ => String::new(),
         };
-        let currently_row: Element<'_, Message> = match currently_label {
-            Some(label) => text(label).size(12).style(theme::text_dim).into(),
-            None => text("").size(12).into(),
-        };
+        let currently_text = currently_label.unwrap_or_default();
+        let info_row = row![
+            text(currently_text)
+                .size(12)
+                .style(theme::text_dim)
+                .width(Length::Fill),
+            text(backend_label.unwrap_or(""))
+                .size(11)
+                .style(theme::text_dim)
+        ]
+        .align_y(iced::alignment::Vertical::Center);
+        let detect_adjust_row = row![
+            text("Detect").size(12).style(theme::text_dim).width(48),
+            button(text("x0.5").size(11))
+                .style(theme::btn)
+                .padding([4, 8])
+                .on_press_maybe(self.detected_bpm.map(|_| Message::AdjustDetectedTempo(0.5))),
+            button(text("x2").size(11))
+                .style(theme::btn)
+                .padding([4, 8])
+                .on_press_maybe(self.detected_bpm.map(|_| Message::AdjustDetectedTempo(2.0))),
+            {
+                let b = button(text("Re-detect").size(11))
+                    .style(theme::btn)
+                    .padding([4, 8]);
+                if loaded && !self.detecting_bpm {
+                    b.on_press(Message::ShowRedetectModal)
+                } else {
+                    b
+                }
+            },
+        ]
+        .spacing(6)
+        .align_y(iced::alignment::Vertical::Center);
         let tempo_panel = container(
             column![
                 row![
@@ -1944,7 +2430,8 @@ impl Rehear {
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
-                currently_row,
+                info_row,
+                detect_adjust_row,
                 row![
                     slider(0.25..=2.0, self.tempo_ratio, {
                         if loaded {
@@ -2064,25 +2551,67 @@ impl Rehear {
         .width(Length::FillPortion(1))
         .height(metrics.controls_height);
 
-        // -- Count-in panel --------------------------------------------------
+        // -- Metronome panel -------------------------------------------------
         let count_toggle_style = if self.count_in_enabled {
             theme::btn_active
         } else {
             theme::btn
         };
-        let count_panel = container(
+        let loop_count_toggle_style = if self.count_in_on_loop {
+            theme::btn_active
+        } else {
+            theme::btn
+        };
+        let metronome_toggle_style = if self.metronome_enabled {
+            theme::btn_active
+        } else {
+            theme::btn
+        };
+        let metronome_panel = container(
             column![
-                text("COUNT-IN").size(10).style(theme::text_dim),
-                {
-                    let b = button(if self.count_in_enabled { "ON" } else { "OFF" })
-                        .style(count_toggle_style)
+                text("METRONOME").size(10).style(theme::text_dim),
+                row![
+                    text("Playback").size(12).style(theme::text_dim).width(56),
+                    {
+                        let b = button(if self.metronome_enabled { "ON" } else { "OFF" })
+                            .style(metronome_toggle_style)
+                            .padding([5, 10]);
+                        if loaded {
+                            b.on_press(Message::ToggleMetronome)
+                        } else {
+                            b
+                        }
+                    },
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                row![
+                    text("Count-in").size(12).style(theme::text_dim).width(56),
+                    {
+                        let b = button(if self.count_in_enabled { "ON" } else { "OFF" })
+                            .style(count_toggle_style)
+                            .padding([5, 10]);
+                        if loaded {
+                            b.on_press(Message::ToggleCountIn)
+                        } else {
+                            b
+                        }
+                    },
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                row![text("On loop").size(12).style(theme::text_dim).width(56), {
+                    let b = button(if self.count_in_on_loop { "ON" } else { "OFF" })
+                        .style(loop_count_toggle_style)
                         .padding([5, 10]);
-                    if loaded {
-                        b.on_press(Message::ToggleCountIn)
+                    if loaded && self.loop_enabled {
+                        b.on_press(Message::ToggleCountInOnLoop)
                     } else {
                         b
                     }
-                },
+                },]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
                 row![
                     text("Bars").size(12).style(theme::text_dim).width(36),
                     slider(1u8..=8u8, self.count_in_bars, {
@@ -2114,7 +2643,7 @@ impl Rehear {
                 row![pitch_panel, tempo_panel]
                     .spacing(metrics.section_gap)
                     .width(Length::Fill),
-                row![loop_panel, count_panel]
+                row![loop_panel, metronome_panel]
                     .spacing(metrics.section_gap)
                     .width(Length::Fill),
             ]
@@ -2122,7 +2651,7 @@ impl Rehear {
             .width(Length::Fill)
         } else {
             column![
-                row![pitch_panel, tempo_panel, loop_panel, count_panel]
+                row![pitch_panel, tempo_panel, loop_panel, metronome_panel]
                     .spacing(metrics.section_gap)
                     .width(Length::Fill)
             ]
@@ -2484,6 +3013,222 @@ impl Rehear {
             .center_y(Length::Fill)
             .into()
     }
+
+    fn build_python_install_modal(&self) -> Element<'_, Message> {
+        let card_body: Element<'_, Message> = if self.python_deps_installing {
+            // Phase 2: in progress -- show live log.
+            let log_rows: Vec<Element<'_, Message>> = self
+                .python_install_log_snapshot
+                .iter()
+                .map(|line| {
+                    text(line.as_str())
+                        .font(Font::MONOSPACE)
+                        .size(10)
+                        .style(theme::text_dim)
+                        .into()
+                })
+                .collect();
+            let log_col = if log_rows.is_empty() {
+                column![text("Starting...").size(10).style(theme::text_dim)]
+            } else {
+                column(log_rows)
+            }
+            .spacing(2);
+            column![
+                text("Installing Beat Analysis Libraries").size(15),
+                scrollable(
+                    container(log_col).padding([6, 10]).width(Length::Fill)
+                )
+                .height(Length::Fixed(180.0)),
+            ]
+            .spacing(12)
+            .into()
+        } else if let Some(success) = self.python_install_result {
+            // Phase 3: done.
+            let status_msg = if success {
+                text("Libraries installed successfully. Reload a track to use them.")
+                    .size(12)
+                    .style(|_: &iced::Theme| iced::widget::text::Style {
+                        color: Some(Color { r: 0.4, g: 0.85, b: 0.4, a: 1.0 }),
+                    })
+            } else {
+                text("Installation failed. Beat detection will use the native fallback.")
+                    .size(12)
+                    .style(|_: &iced::Theme| iced::widget::text::Style {
+                        color: Some(Color { r: 0.9, g: 0.4, b: 0.4, a: 1.0 }),
+                    })
+            };
+            let log_rows: Vec<Element<'_, Message>> = self
+                .python_install_log_snapshot
+                .iter()
+                .map(|line| {
+                    text(line.as_str())
+                        .font(Font::MONOSPACE)
+                        .size(10)
+                        .style(theme::text_dim)
+                        .into()
+                })
+                .collect();
+            column![
+                text("Beat Analysis Libraries").size(15),
+                status_msg,
+                scrollable(
+                    container(column(log_rows).spacing(2))
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                )
+                .height(Length::Fixed(140.0)),
+                button(text("Close").size(13))
+                    .on_press(Message::PythonInstallClosed)
+                    .style(button::secondary),
+            ]
+            .spacing(12)
+            .into()
+        } else {
+            // Phase 1: pre-install -- confirm and options.
+            let beat_this_ready = self.python_package_status
+                .iter().any(|(n, ok)| n == "beat-this" && *ok);
+
+            let status_row = row![
+                text(if beat_this_ready { "Beat This! is already installed." }
+                     else { "Beat This! is not installed." })
+                    .size(12)
+                    .style(move |_: &iced::Theme| iced::widget::text::Style {
+                        color: Some(if beat_this_ready {
+                            Color { r: 0.35, g: 0.85, b: 0.35, a: 1.0 }
+                        } else {
+                            Color { r: 0.85, g: 0.35, b: 0.35, a: 1.0 }
+                        }),
+                    }),
+            ]
+            .align_y(iced::Alignment::Center);
+
+            let madmom_row = checkbox(self.install_madmom)
+                .label("Include madmom (optional, enables DBN post-processing)")
+                .on_toggle(Message::ToggleMadmomInstall)
+                .size(12)
+                .text_size(12);
+
+            column![
+                text("Beat Analysis Libraries").size(15),
+                text("Installs Beat This! for neural beat and tempo detection.")
+                    .size(12)
+                    .style(theme::text_dim),
+                status_row,
+                madmom_row,
+                text("uv will create an isolated Python 3.12 environment in scripts/.venv.")
+                    .size(10)
+                    .style(theme::text_dim),
+                row![
+                    button(text("Install").size(13))
+                        .on_press(Message::PythonInstallConfirmed)
+                        .style(button::primary),
+                    button(text("Skip").size(13))
+                        .on_press(Message::PythonInstallDismissed)
+                        .style(button::secondary),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into()
+        };
+
+        let card: Element<'_, Message> = container(card_body)
+            .style(theme::card)
+            .padding(20)
+            .width(Length::Fixed(440.0))
+            .into();
+
+        opaque(
+            container(card)
+                .style(|_theme: &iced::Theme| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(Color {
+                        r: 0.04,
+                        g: 0.04,
+                        b: 0.08,
+                        a: 0.88,
+                    })),
+                    ..Default::default()
+                })
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+    }
+
+    fn build_redetect_modal(&self) -> Element<'_, Message> {
+        let beat_this_ok = self.python_rhythm_available
+            || self.redetect_package_cache.iter().any(|(n, ok)| n == "beat-this" && *ok);
+        let sel = Some(self.preferred_backend);
+
+        let beat_this_radio: Element<'_, Message> = if beat_this_ok {
+            column![
+                radio("Beat This!", AnalysisBackend::BeatThis, sel, Message::SetPreferredBackend)
+                    .size(14).text_size(13).spacing(8),
+                text("Neural beat tracker (uses madmom for DBN when available)")
+                    .size(10).style(theme::text_dim),
+            ]
+            .spacing(2)
+            .into()
+        } else {
+            column![
+                radio("Beat This!", AnalysisBackend::BeatThis, sel, Message::SetPreferredBackend)
+                    .size(14).text_size(13).spacing(8),
+                text("Not installed -- run Install from the tempo panel")
+                    .size(10).style(theme::text_dim),
+            ]
+            .spacing(2)
+            .into()
+        };
+
+        let card_body: Element<'_, Message> = column![
+            text("Beat Detection Backend").size(15),
+            text("Selection is saved as your default.")
+                .size(11)
+                .style(theme::text_dim),
+            beat_this_radio,
+            column![
+                radio("Native  (Rust)", AnalysisBackend::Native, sel, Message::SetPreferredBackend)
+                    .size(14).text_size(13).spacing(8),
+                text("Fast built-in fallback, no Python required")
+                    .size(10).style(theme::text_dim),
+            ]
+            .spacing(2),
+            row![
+                button(text("Re-detect").size(13))
+                    .style(button::primary)
+                    .padding([6, 14])
+                    .on_press(Message::RedetectWithPreferred),
+                button(text("Cancel").size(13))
+                    .style(button::secondary)
+                    .padding([6, 14])
+                    .on_press(Message::DismissRedetectModal),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .into();
+
+        let card: Element<'_, Message> = container(card_body)
+            .style(theme::card)
+            .padding(20)
+            .width(Length::Fixed(320.0))
+            .into();
+
+        opaque(
+            container(card)
+                .style(|_theme: &iced::Theme| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(Color {
+                        r: 0.04,
+                        g: 0.04,
+                        b: 0.08,
+                        a: 0.88,
+                    })),
+                    ..Default::default()
+                })
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2575,6 +3320,139 @@ fn fmt_loop_time(t: Option<Duration>) -> String {
         None => "00:00.000".into(),
         Some(d) => fmt_clock_millis(d.as_millis()),
     }
+}
+
+/// Detect the best available Python package manager on this system.
+/// Returns a short identifier such as `"uv"`, `"pip3"`, or `"pip"`.
+/// Detect the best available Python package manager to show in the install modal.
+/// Returns a short label like `"uv"` or `"pip3"` for display purposes only;
+/// the actual install tries every strategy automatically.
+fn detect_python_installer() -> Option<String> {
+    use std::process::Command;
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Check uv in common install locations in addition to PATH.
+    let uv_paths = [
+        "uv".to_string(),
+        format!("{home}/.cargo/bin/uv"),
+        format!("{home}/.local/bin/uv"),
+        "/opt/homebrew/bin/uv".to_string(),
+        "/usr/local/bin/uv".to_string(),
+    ];
+    for path in &uv_paths {
+        let ok = Command::new(path)
+            .args(["pip", "--version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some("uv".to_string());
+        }
+    }
+
+    // Any pip variant available?
+    for cmd in ["pip3", "pip", "python3", "python"] {
+        let args: &[&str] = if cmd.starts_with("python") {
+            &["-m", "pip", "--version"]
+        } else {
+            &["--version"]
+        };
+        let ok = Command::new(cmd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(cmd.to_string());
+        }
+    }
+    None
+}
+
+
+/// Sync the scripts subproject venv using `uv sync`.
+/// All dependencies are declared in `scripts/pyproject.toml`, including
+/// `[tool.uv.extra-build-dependencies]` for madmom's undeclared Cython requirement.
+fn install_python_rhythm_deps(log: Arc<Mutex<Vec<String>>>, install_madmom: bool) -> bool {
+    use std::process::Command;
+
+    let push = |msg: &str| {
+        info!("{}", msg);
+        if let Ok(mut l) = log.lock() {
+            l.push(msg.to_string());
+        }
+    };
+    let push_err = |prefix: &str, err: &str| {
+        let trimmed = err.trim();
+        if trimmed.is_empty() { return; }
+        for line in trimmed.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            push(&format!("  {prefix}: {line}"));
+        }
+    };
+
+    let home = std::env::var("HOME").unwrap_or_default();
+    let project_dir = scripts_project_dir();
+    let project_str = project_dir.to_string_lossy().to_string();
+
+    let run_in = |cmd: &str, args: &[&str], dir: &str| -> (bool, String) {
+        match Command::new(cmd).args(args).current_dir(dir).output() {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                (out.status.success(), format!("{stdout}{stderr}"))
+            }
+            Err(e) => (false, e.to_string()),
+        }
+    };
+
+    let uv_candidates = [
+        "uv".to_string(),
+        format!("{home}/.cargo/bin/uv"),
+        format!("{home}/.local/bin/uv"),
+        "/opt/homebrew/bin/uv".to_string(),
+        "/usr/local/bin/uv".to_string(),
+    ];
+    let uv_exe = uv_candidates.iter().find_map(|uv| {
+        Command::new(uv).arg("--version")
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().ok().filter(|s| s.success()).map(|_| uv.clone())
+    });
+
+    let Some(ref uv) = uv_exe else {
+        push("uv not found. Install uv from https://docs.astral.sh/uv/getting-started/installation/");
+        push(&format!("Then run: uv sync --project {project_str}"));
+        return false;
+    };
+    push(&format!("Found uv: {uv}"));
+    push(&format!("Syncing scripts/pyproject.toml in {project_str}..."));
+
+    // --preview-features suppresses the experimental warning for extra-build-dependencies.
+    let mut sync_args = vec!["sync", "--preview-features", "extra-build-dependencies"];
+    if install_madmom {
+        sync_args.extend_from_slice(&["--extra", "madmom"]);
+    }
+    let (ok, out) = run_in(uv, &sync_args, &project_str);
+    // Always show sync output so the user can see what happened.
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        push(line);
+    }
+    if !ok {
+        push_err("uv sync failed", &out);
+        push(&format!("Try manually: cd {project_str} && uv sync"));
+        return false;
+    }
+
+    let available = is_python_rhythm_available();
+    push(if available {
+        "Done! Beat analysis backend is ready."
+    } else {
+        "uv sync succeeded but backend check failed. Check scripts/.venv/bin/python3."
+    });
+    available
 }
 
 /// Format a duration as `M:SS.cc` for the waveform hover tooltip.
