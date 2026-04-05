@@ -28,5 +28,11 @@
     "command": "cargo fmt --all",
     "allow_concurrent_runs": false,
     "use_new_terminal": false
+  },
+  {
+    "label": "run fresh (reinstall beat analysis)",
+    "command": "REHEAR_FORCE_REINSTALL=1 cargo run -p rehear-app",
+    "allow_concurrent_runs": false,
+    "use_new_terminal": true
   }
 ]

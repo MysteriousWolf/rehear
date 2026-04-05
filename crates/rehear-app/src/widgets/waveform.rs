@@ -18,11 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::theme;
+use iced::alignment;
 use iced::keyboard;
 use iced::mouse;
 use iced::widget::Action;
-use iced::widget::canvas::{Cache, Frame, Geometry, Path, Program, Stroke};
-use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::canvas::{Cache, Frame, Geometry, Path, Program, Stroke, Text};
+use iced::widget::text;
+use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use rehear_core::TempoSection;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WaveformPalette {
@@ -94,6 +97,19 @@ const BAR_LINE: Color = Color {
     b: 1.00,
     a: 0.20,
 };
+/// Tempo section change marker.
+const TEMPO_CHANGE_LINE: Color = Color {
+    r: 1.00,
+    g: 0.72,
+    b: 0.20,
+    a: 0.90,
+};
+const TEMPO_CHANGE_TEXT: Color = Color {
+    r: 1.00,
+    g: 0.72,
+    b: 0.20,
+    a: 0.85,
+};
 
 const OVERVIEW_HEIGHT: f32 = 24.0;
 const DETAIL_INSET_Y: f32 = 2.0;
@@ -127,6 +143,12 @@ pub fn detail<M: Clone + 'static>(
     offset_norm: f64,
     bpm: Option<f64>,
     tempo_ratio: f64,
+    beat_offset_secs: f64,
+    beats_per_bar: u8,
+    downbeat_phase: u8,
+    beat_times: Arc<Vec<f64>>,
+    downbeat_times: Arc<Vec<f64>>,
+    tempo_sections: Arc<Vec<TempoSection>>,
     on_loop_in: fn(f64) -> M,
     on_loop_out: fn(f64) -> M,
     on_hover: fn(Option<f64>) -> M,
@@ -148,6 +170,12 @@ pub fn detail<M: Clone + 'static>(
         offset_norm,
         bpm,
         tempo_ratio,
+        beat_offset_secs,
+        beats_per_bar,
+        downbeat_phase,
+        beat_times,
+        downbeat_times,
+        tempo_sections,
         on_loop_in,
         on_loop_out,
         on_hover,
@@ -217,6 +245,12 @@ struct DetailProgram<M> {
     offset_norm: f64,
     bpm: Option<f64>,
     tempo_ratio: f64,
+    beat_offset_secs: f64,
+    beats_per_bar: u8,
+    downbeat_phase: u8,
+    beat_times: Arc<Vec<f64>>,
+    downbeat_times: Arc<Vec<f64>>,
+    tempo_sections: Arc<Vec<TempoSection>>,
     on_loop_in: fn(f64) -> M,
     on_loop_out: fn(f64) -> M,
     on_hover: fn(Option<f64>) -> M,
@@ -244,6 +278,14 @@ pub struct DetailState {
     last_zoom: f64,
     last_offset_norm: f64,
     last_position: Option<Duration>,
+    last_bpm: Option<f64>,
+    last_tempo_ratio: f64,
+    last_beat_offset_secs: f64,
+    last_beats_per_bar: u8,
+    last_downbeat_phase: u8,
+    last_beat_times_ptr: usize,
+    last_downbeat_times_ptr: usize,
+    last_tempo_sections_ptr: usize,
 }
 
 impl Default for DetailState {
@@ -262,6 +304,14 @@ impl Default for DetailState {
             last_zoom: 1.0,
             last_offset_norm: 0.0,
             last_position: None,
+            last_bpm: None,
+            last_tempo_ratio: 1.0,
+            last_beat_offset_secs: 0.0,
+            last_beats_per_bar: 4,
+            last_downbeat_phase: 0,
+            last_beat_times_ptr: 0,
+            last_downbeat_times_ptr: 0,
+            last_tempo_sections_ptr: 0,
         }
     }
 }
@@ -294,7 +344,15 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                 || state.last_size != Some(size)
                 || (state.last_zoom - self.zoom).abs() > 1e-9
                 || (state.last_offset_norm - self.offset_norm).abs() > 1e-9
-                || state.last_position != Some(self.position);
+                || state.last_position != Some(self.position)
+                || state.last_bpm != self.bpm
+                || (state.last_tempo_ratio - self.tempo_ratio).abs() > 1e-9
+                || (state.last_beat_offset_secs - self.beat_offset_secs).abs() > 1e-9
+                || state.last_beats_per_bar != self.beats_per_bar
+                || state.last_downbeat_phase != self.downbeat_phase
+                || state.last_beat_times_ptr != Arc::as_ptr(&self.beat_times) as usize
+                || state.last_downbeat_times_ptr != Arc::as_ptr(&self.downbeat_times) as usize
+                || state.last_tempo_sections_ptr != Arc::as_ptr(&self.tempo_sections) as usize;
             if changed {
                 state.waveform_cache.borrow_mut().clear();
                 unsafe {
@@ -307,6 +365,14 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                     (*s).last_zoom = self.zoom;
                     (*s).last_offset_norm = self.offset_norm;
                     (*s).last_position = Some(self.position);
+                    (*s).last_bpm = self.bpm;
+                    (*s).last_tempo_ratio = self.tempo_ratio;
+                    (*s).last_beat_offset_secs = self.beat_offset_secs;
+                    (*s).last_beats_per_bar = self.beats_per_bar;
+                    (*s).last_downbeat_phase = self.downbeat_phase;
+                    (*s).last_beat_times_ptr = Arc::as_ptr(&self.beat_times) as usize;
+                    (*s).last_downbeat_times_ptr = Arc::as_ptr(&self.downbeat_times) as usize;
+                    (*s).last_tempo_sections_ptr = Arc::as_ptr(&self.tempo_sections) as usize;
                 }
             }
         }
@@ -342,6 +408,19 @@ impl<M: Clone + 'static> Program<M> for DetailProgram<M> {
                     self.duration,
                     self.zoom,
                     self.offset_norm,
+                    self.beat_offset_secs,
+                    self.beats_per_bar,
+                    self.downbeat_phase,
+                    self.beat_times.as_slice(),
+                    self.downbeat_times.as_slice(),
+                );
+                draw_tempo_sections(
+                    frame,
+                    size,
+                    self.duration,
+                    self.zoom,
+                    self.offset_norm,
+                    self.tempo_sections.as_slice(),
                 );
                 draw_loop_markers_zoomed(
                     frame,
@@ -1362,37 +1441,58 @@ fn draw_beat_grid(
     frame: &mut Frame,
     size: Size,
     bpm: Option<f64>,
-    tempo_ratio: f64,
+    _tempo_ratio: f64,
     duration: Duration,
     zoom: f64,
     offset_norm: f64,
+    beat_offset_secs: f64,
+    beats_per_bar: u8,
+    downbeat_phase: u8,
+    beat_times: &[f64],
+    downbeat_times: &[f64],
 ) {
-    let bpm = match bpm {
-        Some(b) if b > 0.0 => b,
-        _ => return,
-    };
     let dur_secs = duration.as_secs_f64();
     if dur_secs <= 0.0 {
         return;
     }
 
-    let effective_bpm = bpm * tempo_ratio;
-    let beat_dur_secs = 60.0 / effective_bpm;
     let visible_dur_secs = dur_secs / zoom;
-    let px_per_beat = (beat_dur_secs / visible_dur_secs) * size.width as f64;
-
-    if px_per_beat < MIN_PX_PER_BEAT {
+    if !beat_times.is_empty() {
+        let px_per_beat = estimate_px_per_event(beat_times, visible_dur_secs, size.width as f64);
+        if px_per_beat < MIN_PX_PER_BEAT {
+            return;
+        }
+        draw_event_grid(
+            frame,
+            size,
+            dur_secs,
+            zoom,
+            offset_norm,
+            beat_times,
+            downbeat_times,
+        );
         return;
     }
 
+    let bpm = match bpm {
+        Some(b) if b > 0.0 => b,
+        _ => return,
+    };
+    let beat_dur_secs = 60.0 / bpm;
+    let px_per_beat = (beat_dur_secs / visible_dur_secs) * size.width as f64;
+    if px_per_beat < MIN_PX_PER_BEAT {
+        return;
+    }
     let visible_start_secs = offset_norm * dur_secs;
     let visible_end_secs = visible_start_secs + visible_dur_secs;
-
-    let first_beat = (visible_start_secs / beat_dur_secs).floor() as i64;
-    let last_beat = (visible_end_secs / beat_dur_secs).ceil() as i64;
+    let phase_origin = beat_offset_secs.rem_euclid(beat_dur_secs);
+    let first_beat = ((visible_start_secs - phase_origin) / beat_dur_secs).floor() as i64;
+    let last_beat = ((visible_end_secs - phase_origin) / beat_dur_secs).ceil() as i64;
+    let beats_per_bar = beats_per_bar.max(1) as i64;
+    let downbeat_phase = (downbeat_phase as i64).rem_euclid(beats_per_bar);
 
     for beat_idx in first_beat..=last_beat {
-        let beat_secs = beat_idx as f64 * beat_dur_secs;
+        let beat_secs = phase_origin + beat_idx as f64 * beat_dur_secs;
         if beat_secs < 0.0 || beat_secs > dur_secs {
             continue;
         }
@@ -1403,7 +1503,7 @@ fn draw_beat_grid(
         }
         let x = (vp_norm * size.width as f64) as f32;
 
-        let is_bar = beat_idx % 4 == 0;
+        let is_bar = (beat_idx - downbeat_phase).rem_euclid(beats_per_bar) == 0;
         let (color, width) = if is_bar {
             (BAR_LINE, 1.0)
         } else {
@@ -1413,6 +1513,130 @@ fn draw_beat_grid(
             &vline(x, size.height),
             Stroke::default().with_color(color).with_width(width),
         );
+    }
+}
+
+fn draw_event_grid(
+    frame: &mut Frame,
+    size: Size,
+    dur_secs: f64,
+    zoom: f64,
+    offset_norm: f64,
+    beat_times: &[f64],
+    downbeat_times: &[f64],
+) {
+    let tolerance = event_match_tolerance(beat_times);
+    for &beat_secs in beat_times {
+        if beat_secs < 0.0 || beat_secs > dur_secs {
+            continue;
+        }
+        let track_norm = beat_secs / dur_secs;
+        let vp_norm = (track_norm - offset_norm) * zoom;
+        if !(0.0..=1.0).contains(&vp_norm) {
+            continue;
+        }
+        let x = (vp_norm * size.width as f64) as f32;
+        let is_bar = downbeat_times
+            .iter()
+            .any(|&downbeat| (downbeat - beat_secs).abs() <= tolerance);
+        let color = if is_bar { BAR_LINE } else { BEAT_LINE };
+        frame.stroke(
+            &vline(x, size.height),
+            Stroke::default().with_color(color).with_width(1.0),
+        );
+    }
+}
+
+fn estimate_px_per_event(event_times: &[f64], visible_dur_secs: f64, width: f64) -> f64 {
+    let mut intervals: Vec<f64> = event_times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|dt| *dt > 0.01)
+        .collect();
+    if intervals.is_empty() || visible_dur_secs <= 0.0 {
+        return 0.0;
+    }
+    intervals.sort_by(|a, b| a.total_cmp(b));
+    let median = intervals[intervals.len() / 2];
+    width * (median / visible_dur_secs)
+}
+
+fn event_match_tolerance(event_times: &[f64]) -> f64 {
+    let mut intervals: Vec<f64> = event_times
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|dt| *dt > 0.01)
+        .collect();
+    if intervals.is_empty() {
+        return 0.05;
+    }
+    intervals.sort_by(|a, b| a.total_cmp(b));
+    let median = intervals[intervals.len() / 2];
+    (median * 0.2).clamp(0.02, 0.12)
+}
+
+fn draw_tempo_sections(
+    frame: &mut Frame,
+    size: Size,
+    duration: Duration,
+    zoom: f64,
+    offset_norm: f64,
+    sections: &[TempoSection],
+) {
+    if sections.is_empty() || duration.is_zero() {
+        return;
+    }
+    let dur_secs = duration.as_secs_f64();
+
+    // Draw a marker at each section boundary (skip the very first start).
+    for section in sections {
+        let boundary_secs = section.start_secs;
+        if boundary_secs <= 0.0 {
+            // First section -- draw a BPM label at the left edge instead.
+            let label = format!("{:.0} BPM", section.bpm);
+            frame.fill_text(Text {
+                content: label,
+                position: Point::new(4.0, 4.0),
+                color: TEMPO_CHANGE_TEXT,
+                size: Pixels(10.0),
+                line_height: text::LineHeight::default(),
+                font: Font::MONOSPACE,
+                align_x: text::Alignment::Left,
+                align_y: alignment::Vertical::Top,
+                max_width: f32::INFINITY,
+                shaping: text::Shaping::Basic,
+            });
+            continue;
+        }
+        let track_norm = boundary_secs / dur_secs;
+        let vp_norm = (track_norm - offset_norm) * zoom;
+        if !(0.0..=1.0).contains(&vp_norm) {
+            continue;
+        }
+        let x = (vp_norm * size.width as f64) as f32;
+
+        // Vertical boundary line.
+        frame.stroke(
+            &vline(x, size.height),
+            Stroke::default()
+                .with_color(TEMPO_CHANGE_LINE)
+                .with_width(1.5),
+        );
+
+        // BPM label above the line.
+        let label = format!("{:.0}", section.bpm);
+        frame.fill_text(Text {
+            content: label,
+            position: Point::new(x + 3.0, 4.0),
+            color: TEMPO_CHANGE_TEXT,
+            size: Pixels(10.0),
+            line_height: text::LineHeight::default(),
+            font: Font::MONOSPACE,
+            align_x: text::Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            max_width: f32::INFINITY,
+            shaping: text::Shaping::Basic,
+        });
     }
 }
 
