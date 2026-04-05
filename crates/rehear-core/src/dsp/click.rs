@@ -118,8 +118,8 @@ pub fn generate_click_track(
 
 /// Generate a click track from explicit beat and downbeat event times.
 ///
-/// Event times are expressed in source-track seconds. This supports tempo drift
-/// and local tempo changes as long as the beat tracker emits those events.
+/// Expects events that have already been normalized (half-time gaps filled)
+/// via `rehear_core::normalize_beat_events`.
 pub fn generate_click_track_from_events(
     total_duration_secs: f64,
     sample_rate: u32,

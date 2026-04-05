@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::audio::decoder::{DecodedAudio, decode_file};
 use crate::audio::output::AudioOutput;
 use crate::dsp::analysis::TempoSection;
-use crate::dsp::click::{generate_click_track, generate_click_track_for_sections, generate_clicks};
+use crate::dsp::click::{generate_click_track, generate_click_track_for_sections, generate_click_track_from_events, generate_clicks};
 use crate::dsp::stretch::semitones_to_ratio;
 use crate::transport::{EngineCommand, LoadedPayload, LoopRegion, PlaybackState, TransportStatus};
 
@@ -97,6 +97,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
     let mut count_in_beat_offset_secs: f64 = 0.0;
     let mut count_in_downbeat_phase: u8 = 0;
     let mut count_in_tempo_sections: Arc<Vec<TempoSection>> = Arc::new(Vec::new());
+    let mut count_in_beat_times: Arc<Vec<f64>> = Arc::new(Vec::new());
+    let mut count_in_downbeat_times: Arc<Vec<f64>> = Arc::new(Vec::new());
     let mut metronome_enabled: bool = false;
     // Active click-track output; None when no count-in is playing.
     let mut count_in_output: Option<AudioOutput> = None;
@@ -132,6 +134,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                         &mut count_in_beat_offset_secs,
                         &mut count_in_downbeat_phase,
                         &mut count_in_tempo_sections,
+                        &mut count_in_beat_times,
+                        &mut count_in_downbeat_times,
                         &mut metronome_enabled,
                         &mut count_in_output,
                         &mut metronome_output,
@@ -167,6 +171,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                             count_in_beat_offset_secs,
                             count_in_downbeat_phase,
                             count_in_tempo_sections.as_ref(),
+                            count_in_beat_times.as_ref(),
+                            count_in_downbeat_times.as_ref(),
                             tempo_ratio,
                             duration,
                         );
@@ -187,6 +193,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                         count_in_beat_offset_secs,
                         count_in_downbeat_phase,
                         count_in_tempo_sections.as_ref(),
+                        count_in_beat_times.as_ref(),
+                        count_in_downbeat_times.as_ref(),
                         tempo_ratio,
                         duration,
                     );
@@ -238,6 +246,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                                 count_in_beat_offset_secs,
                                 count_in_downbeat_phase,
                                 count_in_tempo_sections.as_ref(),
+                                count_in_beat_times.as_ref(),
+                                count_in_downbeat_times.as_ref(),
                                 tempo_ratio,
                                 duration,
                             );
@@ -255,6 +265,8 @@ fn run_engine(cmd_rx: Receiver<EngineCommand>, status_tx: Sender<TransportStatus
                                 count_in_beat_offset_secs,
                                 count_in_downbeat_phase,
                                 count_in_tempo_sections.as_ref(),
+                                count_in_beat_times.as_ref(),
+                                count_in_downbeat_times.as_ref(),
                                 tempo_ratio,
                                 duration,
                             );
@@ -328,6 +340,8 @@ fn handle_command(
     count_in_beat_offset_secs: &mut f64,
     count_in_downbeat_phase: &mut u8,
     count_in_tempo_sections: &mut Arc<Vec<TempoSection>>,
+    count_in_beat_times: &mut Arc<Vec<f64>>,
+    count_in_downbeat_times: &mut Arc<Vec<f64>>,
     metronome_enabled: &mut bool,
     count_in_output: &mut Option<AudioOutput>,
     metronome_output: &mut Option<AudioOutput>,
@@ -406,6 +420,8 @@ fn handle_command(
                             *count_in_beat_offset_secs,
                             *count_in_downbeat_phase,
                             count_in_tempo_sections.as_ref(),
+                            count_in_beat_times.as_ref(),
+                            count_in_downbeat_times.as_ref(),
                             *tempo_ratio,
                             *duration,
                         );
@@ -422,6 +438,8 @@ fn handle_command(
                         *count_in_beat_offset_secs,
                         *count_in_downbeat_phase,
                         count_in_tempo_sections.as_ref(),
+                        count_in_beat_times.as_ref(),
+                        count_in_downbeat_times.as_ref(),
                         *tempo_ratio,
                         *duration,
                     );
@@ -524,6 +542,8 @@ fn handle_command(
             beat_offset_secs,
             downbeat_phase,
             tempo_sections,
+            beat_times,
+            downbeat_times,
             metronome_enabled: next_metronome_enabled,
         } => {
             *count_in_bars = bars;
@@ -533,6 +553,8 @@ fn handle_command(
             *count_in_beat_offset_secs = beat_offset_secs;
             *count_in_downbeat_phase = downbeat_phase;
             *count_in_tempo_sections = tempo_sections;
+            *count_in_beat_times = beat_times;
+            *count_in_downbeat_times = downbeat_times;
             *metronome_enabled = next_metronome_enabled;
             if !*metronome_enabled || bpm <= 0.0 {
                 *metronome_output = None;
@@ -546,6 +568,8 @@ fn handle_command(
                     *count_in_beat_offset_secs,
                     *count_in_downbeat_phase,
                     count_in_tempo_sections.as_ref(),
+                    count_in_beat_times.as_ref(),
+                    count_in_downbeat_times.as_ref(),
                     *tempo_ratio,
                     *duration,
                 );
@@ -600,6 +624,8 @@ fn handle_command(
                                 *count_in_beat_offset_secs,
                                 *count_in_downbeat_phase,
                                 count_in_tempo_sections.as_ref(),
+                                count_in_beat_times.as_ref(),
+                                count_in_downbeat_times.as_ref(),
                                 *tempo_ratio,
                                 *duration,
                             );
@@ -652,6 +678,8 @@ fn handle_command(
                             *count_in_beat_offset_secs,
                             *count_in_downbeat_phase,
                             count_in_tempo_sections.as_ref(),
+                            count_in_beat_times.as_ref(),
+                            count_in_downbeat_times.as_ref(),
                             *tempo_ratio,
                             *duration,
                         );
@@ -710,6 +738,8 @@ fn start_metronome(
     beat_offset_secs: f64,
     downbeat_phase: u8,
     tempo_sections: &[TempoSection],
+    beat_times: &[f64],
+    downbeat_times: &[f64],
     duration: Duration,
 ) -> Option<AudioOutput> {
     const CLICK_SR: u32 = 44100;
@@ -717,19 +747,28 @@ fn start_metronome(
         return None;
     }
 
-    let click_samples = if tempo_sections.is_empty() {
-        generate_click_track(
+    // Prefer event-based generation when explicit beat times are available;
+    // this tracks the actual beats without drift, even when tempo is slightly unsteady.
+    let click_samples = if !beat_times.is_empty() {
+        generate_click_track_from_events(
             duration.as_secs_f64(),
-            bpm,
+            CLICK_SR,
+            beat_times,
+            downbeat_times,
+        )
+    } else if !tempo_sections.is_empty() {
+        generate_click_track_for_sections(
+            duration.as_secs_f64(),
+            tempo_sections,
             beats_per_bar,
             CLICK_SR,
             beat_offset_secs,
             downbeat_phase,
         )
     } else {
-        generate_click_track_for_sections(
+        generate_click_track(
             duration.as_secs_f64(),
-            tempo_sections,
+            bpm,
             beats_per_bar,
             CLICK_SR,
             beat_offset_secs,
@@ -770,6 +809,8 @@ fn sync_metronome_playback(
     beat_offset_secs: f64,
     downbeat_phase: u8,
     tempo_sections: &[TempoSection],
+    beat_times: &[f64],
+    downbeat_times: &[f64],
     tempo_ratio: f64,
     duration: Duration,
 ) {
@@ -790,6 +831,8 @@ fn sync_metronome_playback(
             beat_offset_secs,
             downbeat_phase,
             tempo_sections,
+            beat_times,
+            downbeat_times,
             duration,
         );
     }

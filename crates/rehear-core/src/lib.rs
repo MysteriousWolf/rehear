@@ -7,7 +7,7 @@ pub mod transport;
 
 pub use dsp::analysis::{
     RhythmAnalysis, RhythmBackend, TempoSection, analyze_rhythm, analyze_rhythm_with_bpm,
-    detect_bpm, detect_tempo_sections, detect_tempo_sections_with_ratio,
+    detect_bpm, detect_tempo_sections, detect_tempo_sections_with_ratio, normalize_beat_events,
 };
 pub use dsp::export::{
     CountInConfig as ExportCountInConfig, ExportConfig, ExportError,

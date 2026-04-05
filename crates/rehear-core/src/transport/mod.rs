@@ -73,6 +73,12 @@ pub enum EngineCommand {
         /// Tempo sections for section-aware constant-BPM metronome generation.
         /// Empty = single constant BPM throughout.
         tempo_sections: Arc<Vec<TempoSection>>,
+        /// Explicit beat times from the beat tracker (seconds).  When non-empty
+        /// the metronome uses event-based click generation instead of the
+        /// constant-BPM grid, which avoids drift on tracks with subtle tempo changes.
+        beat_times: Arc<Vec<f64>>,
+        /// Explicit downbeat times paired with beat_times.
+        downbeat_times: Arc<Vec<f64>>,
         metronome_enabled: bool,
     },
 

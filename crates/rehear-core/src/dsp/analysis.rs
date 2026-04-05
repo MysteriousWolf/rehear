@@ -877,6 +877,54 @@ pub fn detect_tempo_sections_with_ratio(
     sections
 }
 
+/// Correct half-time tracking artifacts in beat and downbeat event lists.
+///
+/// Beat trackers sometimes enter half-time mode for a passage, emitting beats
+/// (and downbeats) at ~2x the normal interval. This function detects gaps
+/// between 1.6x and 2.4x the median event period and inserts a midpoint event,
+/// restoring the correct density.  Both lists should be passed together so that
+/// inserted beats near a skipped bar start are still recognized as downbeats.
+///
+/// The returned pair is `(beat_times, downbeat_times)` with any gaps filled.
+pub fn normalize_beat_events(
+    beat_times: &[f64],
+    downbeat_times: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    (
+        fill_halftime_gaps(beat_times),
+        fill_halftime_gaps(downbeat_times),
+    )
+}
+
+fn fill_halftime_gaps(times: &[f64]) -> Vec<f64> {
+    if times.len() < 4 {
+        return times.to_vec();
+    }
+    let median = {
+        let mut intervals: Vec<f64> = times
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|dt| (0.10..3.0).contains(dt))
+            .collect();
+        if intervals.is_empty() {
+            return times.to_vec();
+        }
+        intervals.sort_by(|a, b| a.total_cmp(b));
+        intervals[intervals.len() / 2]
+    };
+
+    let mut out = Vec::with_capacity(times.len() * 2);
+    out.push(times[0]);
+    for window in times.windows(2) {
+        let gap = window[1] - window[0];
+        if gap > median * 1.6 && gap < median * 2.4 {
+            out.push(window[0] + gap * 0.5);
+        }
+        out.push(window[1]);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ use rehear_core::{
     Scale, SearchResult, SpotifyCredentials, SpotifyTrackInfo, Stem, StemPaths, TempoSection,
     TrackMetadata, TransportStatus, analyze_rhythm, analyze_rhythm_file,
     analyze_rhythm_file_with_bpm, analyze_rhythm_file_with_forced_backend,
-    analyze_rhythm_with_bpm, cached_stems, enrich_track,
+    analyze_rhythm_with_bpm, cached_stems, enrich_track, normalize_beat_events,
     export_track, extract_accent_colors, fetch_musicbrainz_art, fetch_youtube_thumbnail,
     check_python_packages, is_demucs_available, is_python_rhythm_available, read_local_metadata,
     scripts_project_dir, semitone_distance,
@@ -957,8 +957,12 @@ impl Rehear {
                         self.downbeat_phase = analysis
                             .downbeat_phase
                             .min(self.beats_per_bar.saturating_sub(1));
-                        self.beat_times = Arc::new(analysis.beat_times.clone());
-                        self.downbeat_times = Arc::new(analysis.downbeat_times.clone());
+                        let (norm_beats, norm_downbeats) = normalize_beat_events(
+                            &analysis.beat_times,
+                            &analysis.downbeat_times,
+                        );
+                        self.beat_times = Arc::new(norm_beats);
+                        self.downbeat_times = Arc::new(norm_downbeats);
                         self.tempo_sections = Arc::new(analysis.tempo_sections.clone());
                         self.current_section_idx = None;
                         info!(
@@ -1879,6 +1883,8 @@ impl Rehear {
             beat_offset_secs: self.beat_grid_offset_secs,
             downbeat_phase: self.downbeat_phase,
             tempo_sections: Arc::clone(&self.tempo_sections),
+            beat_times: Arc::clone(&self.beat_times),
+            downbeat_times: Arc::clone(&self.downbeat_times),
             metronome_enabled: self.metronome_enabled,
         });
     }
